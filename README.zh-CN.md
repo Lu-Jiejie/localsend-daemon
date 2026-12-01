@@ -1,0 +1,130 @@
+# localsend-daemon
+
+*给已 root 的安卓设备用的、非官方的 LocalSend 常驻接收端*
+
+![platform](https://img.shields.io/badge/platform-Android%208%2B%20(root)-3ddc84?style=flat-square)
+![module](https://img.shields.io/badge/Magisk%20%7C%20KernelSU%20%7C%20APatch-module-orange?style=flat-square)
+![protocol](https://img.shields.io/badge/LocalSend%20protocol-v2.2-0468d7?style=flat-square)
+![deps](https://img.shields.io/badge/Go-zero%20dependencies-00add8?style=flat-square)
+![tests](https://img.shields.io/badge/protocol%20tests-37%2F37-brightgreen?style=flat-square)
+
+[English](README.md) • 简体中文 • [原理](#原理) • [安装](#安装) • [验证](#验证) • [配置](#配置) • [限制](#限制) • [构建](#构建)
+
+LocalSend 的安卓端只在**传输进行中**持有前台服务。一旦进程被冻结、进入 Doze 或被你划掉，53317 端口就没了，电脑随即看不到这台手机。本模块用 root 守护进程长期占住这个端口，并**整体继承官方 App 的身份**——电脑端始终只看到同一台设备，所有设置仍然在 App 里改。
+
+## 原理
+
+**官方 App 为什么会消失。** 它的前台服务是按需起停的（`TransferNotification` 有引用计数，只在传输时有效）。没有前台服务就没有前台优先级：缓存冻结器、App Standby、Doze 会把进程冻死或杀掉，53317 上的监听随之消失。手机 → 电脑不受影响（它主动连出去），断掉的是"电脑 → 手机"的发现。
+
+**守护进程为什么关不掉。** `service.sh` 由 `init` 执行，用 `nohup` 拉起守护进程后自己立刻退出，于是守护进程成为 **init 的子进程（uid 0）**——它不在 Android 的 App 进程表里，冻结器、Doze、"划掉后台"都管不到它。脚本里的守护循环会在它意外退出后 5 秒内重新拉起。
+
+**发现链路。** 电脑向 `224.0.0.167:53317` 组播 announce → 守护进程以单播 `POST /register` 应答 → 电脑回连来源 IP，设备进入列表。
+
+> [!NOTE]
+> Rust 侧没有 `MulticastLock`，熄屏后 Wi-Fi 驱动可能过滤组播。此时守护进程退化为"只发公告"，依然有效：电脑会应答每一次公告（已在真机外实测）。
+
+**为什么是同一台设备。** 电脑端以**指纹**（App 的 `securityContext.certificateHash`）为主键，指纹相同即同一条记录。守护进程直接读 App 自己的设置文件，复用它的别名、端口、https 证书、接收 PIN、快传模式、收藏与黑白名单、接收目录、设备型号：
+
+```
+/data/data/org.localsend.localsend_app/shared_prefs/FlutterSharedPreferences.xml
+```
+
+接收目录会从 `/storage/emulated/N/…` 映射到 root 可写的 `/data/media/N/…`；型号按 App 的同一套规则取**品牌**（`Build.BRAND`，例如 `Redmi`），而不是 `ro.product.model`。
+
+**让位。** 官方 App 打开时需要独占 53317。守护进程每 300 ms 扫一次 `/proc`，一发现 App 出现就停止监听与公告，等你划掉它再接管。整个过程设备始终是同一条记录，只是"接手的进程"换了（App 接手期间，传输按 App 的规则和确认弹窗走）。
+
+协议范围只做 LocalSend v2.2 的接收侧——`announce`、`/register`、`/info`、`/prepare-upload`、`/upload`、`/cancel`——零第三方依赖。
+
+## 安装
+
+```bash
+adb push dist/localsend-daemon-v0.4.0.zip /sdcard/Download/
+adb shell su -c 'ksud module install /sdcard/Download/localsend-daemon-v0.4.0.zip'        # KernelSU
+adb shell su -c 'magisk --install-module /sdcard/Download/localsend-daemon-v0.4.0.zip'   # Magisk
+```
+
+重启生效，或立刻启动：`su -c 'sh /data/adb/modules/localsend_daemon/service.sh'`。
+
+> [!IMPORTANT]
+> 从 v0.3.x（模块 id 为 `localsend_recv`）升级？请先在管理器里**卸载旧模块**，再装这个——id 变了，两个守护进程会抢同一个端口。官方 App 不需要常驻、也不必加电池白名单，但**必须保持安装**：别名、指纹、端口、PIN 都在它的设置里。没有 App 时守护进程会退回自己的 `config.json`，于是变成第二台设备。
+
+## 验证
+
+```bash
+adb shell su -c 'pgrep -af localsend-daemon'                    # 在跑吗
+adb shell su -c 'ss -lnpt | grep -E "5331[0-9]"'                # 端口绑上了吗（端口来自 App）
+adb shell su -c 'cat /data/local/tmp/localsend-daemon.log'      # 镜像到了什么、有没有让位
+# 手机浏览器打开 http://127.0.0.1:53317/
+```
+
+正常启动的日志长这样：
+
+```
+mirroring app settings from …/FlutterSharedPreferences.xml: alias="…" fingerprint=… port=53317 tls=true …
+serving on :53317 (https) as "…"
+```
+
+打开官方 App，应当看到 `official app is running — standing by until it exits`；划掉它，日志回到 `taking the port back` 与 `serving on :…`。
+
+## 配置
+
+**只有一份配置，就是官方 App。** 别名、端口、协议、PIN、快传模式、收藏、黑白名单、接收目录全部从它读取，改动 10 秒内生效，不用重启模块。
+
+`/data/adb/localsend-daemon/config.json` 只在两种情况下有用：App 不存在（作为兜底值），或你想临时覆盖某一项。
+
+```json
+{
+    "alias": "LocalSend",
+    "port": 53317,
+    "download_dir": "",
+    "pin": "",
+    "fingerprint": "",
+    "device_model": "",
+    "device_type": "mobile",
+    "announce_seconds": 10,
+    "mirror_app": true,
+    "yield_to_app": true
+}
+```
+
+| 字段 | 含义 |
+| --- | --- |
+| `download_dir` | 留空 = 跟随 App 的"保存到文件夹"；填了则覆盖 |
+| `mirror_app` | 默认 `true`。设为 `false` 就不再读 App，改用本文件的 `alias`/`port`/`fingerprint`/`pin`（电脑端会看到另一台设备） |
+| `yield_to_app` | 默认 `true`。设为 `false` 则 App 运行时也不让出端口（App 就绑不上了） |
+| `pin` / `alias` / `port` / `fingerprint` / `device_model` / `device_type` | 仅在 `mirror_app=false` 时使用 |
+| `announce_seconds` / `app_package` / `app_prefs` / `https` / `no_multicast_listen` | 公告间隔、备选包名/路径、协议与"只公告"开关，用于非镜像模式 |
+
+改完执行 `su -c 'pkill -f localsend-daemon'`，守护循环会自动重启它。
+
+## 限制
+
+- **只做接收**：发送仍然交给官方 App（同一身份，随时可用）。
+- **无通知**：传输只记日志；文件不会进相册（`save_to_gallery` 走 MediaStore，只有 App 写得了）。
+- **单会话**：同一时刻只接受一个发送方，与上游行为一致。
+- **`quick_save=off` 无法弹窗确认**：那种模式下 App 会问"接收吗"，守护进程没有界面，未设 PIN 时只能直接拒绝（日志会写明原因）。要么把 App 设成 `on`，要么设一个 PIN。
+
+## 构建
+
+```powershell
+pwsh -File build.ps1            # 交叉编译 linux/arm64+arm+amd64，打包 dist/localsend-daemon-v0.4.0.zip
+pwsh -File build.ps1 -Test      # 附带跑协议冒烟测试（37 项）
+```
+
+产物是可刷入的模块 zip：三个静态二进制都打包在内，启动时按 ABI 选择（arm64 约 7 MB，只用 Go 标准库，无 cgo）。
+
+## 目录
+
+```
+main.go            配置、启动、组播公告与应答、让位
+server.go          v2.2 接收端点（register/info/prepare-upload/upload/cancel）
+mirror.go          读 App 的 FlutterSharedPreferences，复刻身份、TLS 证书与放行规则
+module/            模块骨架（module.prop / service.sh 启动与守护 / uninstall.sh 清理）
+test_smoke.py      协议冒烟测试（37 项：状态码、路径穿越、重名、大小校验、镜像、让位、型号）
+mirror_test.go     Go 单测（接收目录映射、放行策略）
+model_test.go      Go 单测（型号与 App 一致：品牌、首字母大写）
+tls_check.py       用真实 settings.json 校验服务端证书与 App 指纹一致
+build.ps1          交叉编译 + 模块打包
+```
+
+卸载：在 KernelSU / Magisk 里移除模块即可，`uninstall.sh` 会停掉守护循环与守护进程，并清理 `/data/adb/localsend-daemon` 和日志。**已接收的文件不会被删**，官方 App 也不受任何影响。

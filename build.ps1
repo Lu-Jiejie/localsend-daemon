@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Cross-compile localsend-recv for Android and pack a Magisk / KernelSU module zip.
+    Cross-compile localsend-daemon for Android and pack a Magisk / KernelSU module zip.
 
 .EXAMPLE
     pwsh -File build.ps1            # build arm64 + arm + amd64, pack the zip
@@ -22,7 +22,7 @@ Get-Content -LiteralPath (Join-Path $PSScriptRoot 'module/module.prop') | ForEac
 $version = $props['version']
 $id = $props['id']
 
-Write-Host "== localsend-recv $version ==" -ForegroundColor Cyan
+Write-Host "== localsend-daemon $version ==" -ForegroundColor Cyan
 
 # --- sanity ------------------------------------------------------------------
 $fmt = & gofmt -l .
@@ -32,7 +32,7 @@ if ($LASTEXITCODE -ne 0) { throw 'go vet failed' }
 
 if ($Test) {
     Write-Host '-- smoke test (host build)' -ForegroundColor Yellow
-    $hostExe = Join-Path $env:TEMP 'localsend-recv-host.exe'
+    $hostExe = Join-Path $env:TEMP 'localsend-daemon-host.exe'
     & go build -trimpath -o $hostExe .
     if ($LASTEXITCODE -ne 0) { throw 'host build failed' }
     & python (Join-Path $PSScriptRoot 'test_smoke.py') $hostExe
@@ -47,9 +47,9 @@ Remove-Item -LiteralPath $modDir -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $binDir | Out-Null
 
 $targets = @(
-    @{ GOARCH = 'arm64'; GOARM = '';  Name = 'localsend-recv-arm64' },
-    @{ GOARCH = 'arm';   GOARM = '7'; Name = 'localsend-recv-arm'   },
-    @{ GOARCH = 'amd64'; GOARM = '';  Name = 'localsend-recv-amd64' }
+    @{ GOARCH = 'arm64'; GOARM = '';  Name = 'localsend-daemon-arm64' },
+    @{ GOARCH = 'arm';   GOARM = '7'; Name = 'localsend-daemon-arm'   },
+    @{ GOARCH = 'amd64'; GOARM = '';  Name = 'localsend-daemon-amd64' }
 )
 
 $env:CGO_ENABLED = '0'
@@ -69,6 +69,7 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'module/module.prop') -Destinati
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'module/service.sh') -Destination $modDir
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'module/uninstall.sh') -Destination $modDir
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README.md') -Destination (Join-Path $modDir 'README.md') -ErrorAction SilentlyContinue
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README.zh-CN.md') -Destination (Join-Path $modDir 'README.zh-CN.md') -ErrorAction SilentlyContinue
 
 # Shell scripts must keep LF line endings and be executable.
 foreach ($script in 'service.sh', 'uninstall.sh') {
@@ -84,7 +85,7 @@ Get-ChildItem -LiteralPath $binDir | ForEach-Object {
 if (-not $SkipZip) {
     $dist = Join-Path $PSScriptRoot 'dist'
     New-Item -ItemType Directory -Force -Path $dist | Out-Null
-    $zip = Join-Path $dist "localsend-recv-$version.zip"
+    $zip = Join-Path $dist "localsend-daemon-$version.zip"
     Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
     Push-Location -LiteralPath $modDir
     try {

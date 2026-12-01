@@ -1,4 +1,4 @@
-// localsend-recv — a minimal, dependency-free LocalSend (v2.2 protocol) receiver.
+// localsend-daemon — a minimal, dependency-free LocalSend (v2.2 protocol) receiver.
 //
 // Designed to run as a root daemon on Android (Magisk / KernelSU module) so the
 // device is reachable 24/7 without the Flutter app being alive: the daemon is an
@@ -75,7 +75,7 @@ type Config struct {
 
 func defaultConfig() Config {
 	return Config{
-		Alias:           "Android 常驻",
+		Alias:           "LocalSend",
 		Port:            53317,
 		DownloadDir:     defaultDownloadDir(),
 		DeviceType:      "mobile",
@@ -327,7 +327,7 @@ func main() {
 	app.refresh()
 	app.mux = app.routes()
 
-	log.Printf("localsend-recv %s: dir=%s mirror=%v yield=%v", protocolVersion, cfg.DownloadDir, cfg.MirrorApp, cfg.YieldToApp)
+	log.Printf("localsend-daemon %s: dir=%s mirror=%v yield=%v", protocolVersion, cfg.DownloadDir, cfg.MirrorApp, cfg.YieldToApp)
 
 	go app.announceLoop()
 	go app.runNetwork()
@@ -350,7 +350,7 @@ func (a *App) routes() *http.ServeMux {
 		}
 		self, set := a.snapshot()
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		fmt.Fprintf(w, "localsend-recv (%s)\nalias: %s\nfingerprint: %s\nport: %d\nprotocol: %s\ndownload dir: %s\nuptime: %s\n",
+		fmt.Fprintf(w, "localsend-daemon (%s)\nalias: %s\nfingerprint: %s\nport: %d\nprotocol: %s\ndownload dir: %s\nuptime: %s\n",
 			protocolVersion, self.Alias, self.Fingerprint, self.Port, self.Protocol, a.downloadDir(),
 			time.Since(a.start).Round(time.Second))
 		if set != nil {

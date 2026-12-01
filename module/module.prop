@@ -1,6 +1,6 @@
-id=localsend_recv
-name=LocalSend 常驻接收
-version=v0.3.1
-versionCode=4
-author=localsend-recv
-description=让安卓设备 7x24 可被 LocalSend 发现并接收文件，无需打开官方 App。以 root 守护进程(不占用 App 生命周期)监听 LocalSend v2.2 协议。默认镜像官方 App 的身份与设置(别名/指纹/端口/证书/PIN/快传模式/收藏/黑白名单)，官方 App 一打开就自动让位，因此在电脑端始终只显示同一台设备，配置全部在 App 里改。
+id=localsend_daemon
+name=LocalSend Daemon (常驻接收)
+version=v0.4.0
+versionCode=5
+author=localsend-daemon
+description=Always-on LocalSend receiver: keeps an Android device discoverable 24/7 without opening the official app. Runs as a root daemon outside the app lifecycle and mirrors the app's identity and settings (alias, fingerprint, port, certificate, PIN, quick-save, favorites), stepping aside whenever the app is open — so it never shows up as a second device. | 常驻接收，配置全部沿用官方 App。

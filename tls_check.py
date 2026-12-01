@@ -4,7 +4,7 @@ Reads the real security context out of a LocalSend settings.json, builds a fake
 FlutterSharedPreferences.xml from it, starts the daemon and compares the served
 certificate's SHA-256 with the app's certificateHash.
 
-Usage: python tls_check.py <path/to/settings.json> <path/to/localsend-recv.exe>
+Usage: python tls_check.py <path/to/settings.json> <path/to/localsend-daemon.exe>
 """
 
 import hashlib

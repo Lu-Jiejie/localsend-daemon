@@ -5,9 +5,9 @@
 # Order matters: kill the supervisor loop first, otherwise it would restart the
 # daemon right after we kill it.
 
-pkill -f '/modules/localsend_recv/service.sh' 2>/dev/null
+pkill -f '/modules/localsend_daemon/service.sh' 2>/dev/null
 sleep 1
-pkill -f 'localsend-recv' 2>/dev/null
+pkill -f 'localsend-daemon' 2>/dev/null
 
-rm -rf /data/adb/localsend-recv
-rm -f /data/local/tmp/localsend-recv.log /data/local/tmp/localsend-recv.log.1
+rm -rf /data/adb/localsend-daemon
+rm -f /data/local/tmp/localsend-daemon.log /data/local/tmp/localsend-daemon.log.1

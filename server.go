@@ -284,7 +284,7 @@ func (a *App) writeFile(body io.Reader, dto FileDTO) (string, error) {
 	if err != nil {
 		// Android's FUSE layer can reject writes to some locations; fall back to
 		// the app-private directory rather than dropping the transfer.
-		fallback := filepath.Join("/data/local/tmp/localsend-recv", filepath.FromSlash(rel))
+		fallback := filepath.Join("/data/local/tmp/localsend-daemon", filepath.FromSlash(rel))
 		if err2 := os.MkdirAll(filepath.Dir(fallback), 0o755); err2 != nil {
 			return "", err
 		}

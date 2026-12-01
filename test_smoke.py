@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Smoke test for localsend-recv.
+"""Smoke test for localsend-daemon.
 
 Spawns the daemon on a spare port and exercises the whole v2.2 receiver flow the
 way a LocalSend peer would:  register -> info -> prepare-upload -> upload -> done,
 plus the error paths (wrong token, PIN required, traversal, collisions).
 
-Usage:  python test_smoke.py /path/to/localsend-recv[.exe]
+Usage:  python test_smoke.py /path/to/localsend-daemon[.exe]
 """
 
 import json
@@ -254,8 +254,8 @@ def main():
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
-    exe = sys.argv[1] if len(sys.argv) > 1 else "localsend-recv.exe"
-    workdir = tempfile.mkdtemp(prefix="lsrecv-")
+    exe = sys.argv[1] if len(sys.argv) > 1 else "localsend-daemon.exe"
+    workdir = tempfile.mkdtemp(prefix="lsdaemon-")
     dl = os.path.join(workdir, "dl")
     os.makedirs(dl, exist_ok=True)
 

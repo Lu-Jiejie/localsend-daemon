@@ -1,3 +1,3 @@
-module localsend-recv
+module localsend-daemon
 
 go 1.21

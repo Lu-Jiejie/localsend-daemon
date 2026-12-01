@@ -1,23 +1,28 @@
 #!/system/bin/sh
-# localsend-recv boot script (Magisk / KernelSU / APatch).
+# localsend-daemon boot script (Magisk / KernelSU / APatch).
 #
 # The daemon is started as an orphan process owned by init: it is not in
 # Android's app process table, so the cached-app freezer, App Standby and Doze
 # never touch it. A supervisor loop restarts it if it ever exits.
 
 MODDIR=${0%/*}
-DATA=/data/adb/localsend-recv
-LOG=/data/local/tmp/localsend-recv.log
+DATA=/data/adb/localsend-daemon
+LOG=/data/local/tmp/localsend-daemon.log
 MAX_LOG=1048576   # 1 MiB, then rotate once to .log.1
 
 mkdir -p "$DATA"
 
+# Migration guard: an earlier release used the id localsend_recv and a binary
+# named localsend-recv-*. Both would fight over the same port, so drop any stale
+# process left behind by that install.
+pkill -f 'localsend-recv' 2>/dev/null
+
 ABI=$(getprop ro.product.cpu.abi)
 case "$ABI" in
-    arm64*)  BIN="$MODDIR/bin/localsend-recv-arm64" ;;
-    arm*)    BIN="$MODDIR/bin/localsend-recv-arm" ;;
-    x86_64*) BIN="$MODDIR/bin/localsend-recv-amd64" ;;
-    *)       BIN="$MODDIR/bin/localsend-recv-arm64" ;;
+    arm64*)  BIN="$MODDIR/bin/localsend-daemon-arm64" ;;
+    arm*)    BIN="$MODDIR/bin/localsend-daemon-arm" ;;
+    x86_64*) BIN="$MODDIR/bin/localsend-daemon-amd64" ;;
+    *)       BIN="$MODDIR/bin/localsend-daemon-arm64" ;;
 esac
 
 # Seed a config on first run. With mirror_app on, everything below is just a
@@ -25,7 +30,7 @@ esac
 if [ ! -f "$DATA/config.json" ]; then
     cat > "$DATA/config.json" <<EOF
 {
-    "alias": "常驻接收",
+    "alias": "LocalSend",
     "port": 53317,
     "download_dir": "",
     "pin": "",
