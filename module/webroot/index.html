@@ -65,6 +65,7 @@
   .row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
   .row h2 { font-size: 13px; font-weight: 600; color: var(--muted); margin: 0; text-transform: uppercase; letter-spacing: .6px; }
   .link { background: none; border: 0; color: var(--accent); font-size: 13px; font-weight: 600; padding: 4px; cursor: pointer; }
+  .row-actions { display: flex; align-items: center; gap: 4px; }
   pre {
     margin: 0; font-family: var(--mono); font-size: 11.5px; line-height: 1.55;
     color: var(--muted); background: var(--card-2); border-radius: 10px; padding: 10px;
@@ -105,7 +106,13 @@
 </div>
 
 <div class="card">
-  <div class="row"><h2 id="hLog">日志</h2><button class="link" id="btnLog">查看</button></div>
+  <div class="row">
+    <h2 id="hLog">日志</h2>
+    <div class="row-actions">
+      <button class="link" id="btnCopy">复制</button>
+      <button class="link" id="btnLog">查看</button>
+    </div>
+  </div>
   <pre id="log">—</pre>
 </div>
 
@@ -129,7 +136,9 @@
     pid: "进程", uptime: "运行时长", fingerprint: "指纹", updated: "更新于",
     on: "开", off: "关", yes: "是", no: "否",
     noBridge: "当前界面拿不到 root shell 桥，按钮无法使用。可以在模块管理器里点 Action 按钮，或在终端执行：",
-    done: "已执行", failed: "执行失败", sec: " 秒", min: " 分 "
+    done: "已执行", failed: "执行失败", sec: " 秒", min: " 分 ",
+    copy: "复制", copied: "日志已复制", copyFail: "复制失败，已选中文字，可长按手动复制",
+    noLog: "日志是空的", failedHint: "命令没有成功执行，最后几行输出："
   } : {
     subtitle: "Always-on receiver · configured by the official LocalSend app",
     start: "Start", stop: "Stop", restart: "Restart", refresh: "Refresh",
@@ -143,7 +152,9 @@
     pid: "PID", uptime: "Uptime", fingerprint: "Fingerprint", updated: "Updated",
     on: "on", off: "off", yes: "yes", no: "no",
     noBridge: "This WebView has no root shell bridge, so the buttons cannot work. Use the module's Action button, or run:",
-    done: "Done", failed: "Failed", sec: "s", min: "m "
+    done: "Done", failed: "Failed", sec: "s", min: "m ",
+    copy: "Copy", copied: "Log copied", copyFail: "Could not copy — the text is selected, long-press to copy",
+    noLog: "The log is empty", failedHint: "The command failed. Last lines of output:"
   };
 
   var MODDIR = (function () {
@@ -165,17 +176,22 @@
   function beacon(text) {
     try {
       if (!bridge()) return;
-      sh("echo '" + text + "' > /data/local/tmp/localsend-daemon-webui.log 2>/dev/null; " +
-         "chmod 666 /data/local/tmp/localsend-daemon-webui.log 2>/dev/null").catch(function () {});
+      // This lands inside single quotes in a shell command, so keep only
+      // characters that cannot close the quote or start a new command.
+      var safe = String(text).replace(/[^A-Za-z0-9 ._:\/=@+-]/g, "_").slice(0, 200);
+      shRaw("echo '" + safe + "' > /data/local/tmp/localsend-daemon-webui.log 2>/dev/null; " +
+            "chmod 666 /data/local/tmp/localsend-daemon-webui.log 2>/dev/null").catch(function () {});
     } catch (e) {}
   }
 
   var $ = function (id) { return document.getElementById(id); };
   var logVisible = false;
+  var logPrimed = false;
   var working = false;
   var inFlight = false;
   var beaconed = false;
   var lastState = "";
+  var actErrorHtml = "";
 
   function lastHeight() {
     try { return Math.round(document.body.getBoundingClientRect().height); } catch (e) { return 0; }
@@ -195,7 +211,13 @@
       // Managers differ in the shape they hand back; take the first string.
       var keys = ["stdout", "result", "out", "output", "data", "message"];
       for (var i = 0; i < keys.length; i++) {
-        if (typeof r[keys[i]] === "string") return r[keys[i]];
+        if (typeof r[keys[i]] === "string" && r[keys[i]].replace(/\s/g, "") !== "") return r[keys[i]];
+      }
+      // ctl.sh reports failures on stderr, so an empty stdout is not the whole
+      // story: show the error instead of an empty string.
+      if (typeof r.stderr === "string" && r.stderr.replace(/\s/g, "") !== "") return r.stderr;
+      for (var j = 0; j < keys.length; j++) {
+        if (typeof r[keys[j]] === "string") return r[keys[j]];
       }
       return JSON.stringify(r);
     }
@@ -205,38 +227,53 @@
   // Run a command without blocking the WebView: the callback form returns at
   // once and hands the output to a global function later. Managers that block
   // and return the output instead take the same path.
+  //
+  // The exit code travels with the output, because a command that failed must
+  // not be reported as "done" — that is how a broken start looked healthy.
   var cbSeq = 0;
-  function sh(cmd) {
+  function shRaw(cmd) {
     var b = bridge();
     if (!b) return Promise.reject(new Error("no-bridge"));
     return new Promise(function (resolve) {
       var done = false;
-      function finish(v) {
+      function finish(code, out) {
         if (done) return;
         done = true;
-        resolve(normOut(v));
+        resolve({ code: typeof code === "number" ? code : 0, out: normOut(out) });
       }
       var name = "_lsdcb" + (++cbSeq);
       window[name] = function (code, out) {
         try { delete window[name]; } catch (e) {}
-        finish(out);
+        finish(code, out);
       };
       var r;
       try {
         r = b.exec(cmd, "{}", name);
       } catch (e) {
         try { delete window[name]; } catch (e2) {}
-        finish("");
+        done = true;
+        resolve({ code: 127, out: String((e && e.message) || e) });
         return;
       }
-      if (typeof r === "string" && r.replace(/\s/g, "") !== "") { finish(r); return; }
-      if (r && typeof r === "object") { finish(r); return; }
-      // A callback that never arrives must not freeze the panel.
+      if (typeof r === "string" && r.replace(/\s/g, "") !== "") { finish(0, r); return; }
+      if (r && typeof r === "object") {
+        var code = typeof r.errno === "number" ? r.errno : (typeof r.code === "number" ? r.code : 0);
+        finish(code, r);
+        return;
+      }
+      // A callback that never arrives must not freeze the panel, and must not
+      // be mistaken for success either.
       setTimeout(function () {
         try { delete window[name]; } catch (e) {}
-        finish("");
+        done = true;
+        resolve({ code: 124, out: "" });
       }, 8000);
     });
+  }
+
+  // Most callers only read stdout.
+  function sh(cmd) {
+    return shRaw(cmd).then(function (r) { return r.out; });
   }
 
   function escapeHtml(s) {
@@ -318,6 +355,10 @@
 
     if (eff === "error") {
       showBanner(T.errorHint);
+    } else if (actErrorHtml) {
+      // A command that just failed stays visible until something succeeds;
+      // a refresh a second later must not wipe the only explanation we have.
+      showBanner(actErrorHtml);
     } else if (bridge()) {
       showBanner("");
     }
@@ -382,17 +423,89 @@
 
   function loadLog() {
     sh(CTL + " logs 60").then(function (out) {
-      $("log").textContent = String(out || "").trim() || "—";
-      $("log").scrollTop = $("log").scrollHeight;
+      var el = $("log");
+      var text = String(out || "").trim() || "—";
+      if (el.textContent === text) return; // nothing new: leave the scroll alone
+      // Follow the tail only when the reader is already there: dragging the log
+      // back to the bottom every 5 seconds makes it impossible to read.
+      var stick = !logPrimed || el.scrollTop + el.clientHeight >= el.scrollHeight - 40;
+      var prev = el.scrollTop;
+      el.textContent = text;
+      el.scrollTop = stick ? el.scrollHeight : prev;
+      logPrimed = true;
     }).catch(function () {});
+  }
+
+  // Ctrl-C on a phone is the one thing a panel cannot skip: the log is exactly
+  // what gets pasted into a bug report.
+  function writeClipboard(text) {
+    var ok = function () { toast(T.copied); };
+    var fallback = function () {
+      if (legacyCopy(text)) { toast(T.copied); return; }
+      selectLog();
+      toast(T.copyFail);
+    };
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(ok).catch(fallback);
+        return;
+      }
+    } catch (e) {}
+    fallback();
+  }
+
+  // navigator.clipboard needs a secure context and a permission the manager may
+  // not grant; a selected textarea still copies on a user gesture.
+  function legacyCopy(text) {
+    var ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.cssText = "position:fixed;top:-1000px;left:0;opacity:0";
+    document.body.appendChild(ta);
+    var ok = false;
+    try {
+      ta.select();
+      ta.setSelectionRange(0, text.length);
+      ok = document.execCommand("copy");
+    } catch (e) {
+      ok = false;
+    }
+    document.body.removeChild(ta);
+    return ok;
+  }
+
+  function selectLog() {
+    try {
+      var el = $("log");
+      var r = document.createRange();
+      r.selectNodeContents(el);
+      var s = window.getSelection();
+      s.removeAllRanges();
+      s.addRange(r);
+    } catch (e) {}
+  }
+
+  function copyLog() {
+    var text = String($("log").textContent || "").trim();
+    if (text && text !== "—") { writeClipboard(text); return; }
+    // Not loaded yet (log collapsed): fetch a longer tail first.
+    sh(CTL + " logs 200").then(function (out) {
+      var t = String(out || "").trim();
+      if (!t) { toast(T.noLog); return; }
+      writeClipboard(t);
+    }).catch(function () { toast(T.failed); });
   }
 
   function act(cmd) {
     if (working) return;
     working = true;
     $("statusText").textContent = T.busy;
-    sh(CTL + " " + cmd).then(function () {
-      toast(T.done);
+    shRaw(CTL + " " + cmd).then(function (r) {
+      if (r.code === 0) { actErrorHtml = ""; toast(T.done); return; }
+      var detail = String(r.out || "").trim().split("\n").slice(-3).join(" · ").slice(0, 200);
+      actErrorHtml = T.failedHint + "<br><code>" + escapeHtml(detail || "exit " + r.code) + "</code>";
+      toast(T.failed);
+      showBanner(actErrorHtml);
     }).catch(function () {
       toast(T.failed);
     }).then(function () {
@@ -405,10 +518,11 @@
   $("btnStop").onclick = function () { act("stop"); };
   $("btnRestart").onclick = function () { act("restart"); };
   $("btnRefresh").onclick = function () { refresh(); };
+  $("btnCopy").onclick = copyLog;
   $("btnLog").onclick = function () {
     logVisible = !logVisible;
     $("btnLog").textContent = logVisible ? T.hideLog : T.showLog;
-    if (logVisible) loadLog(); else $("log").textContent = "—";
+    if (logVisible) { logPrimed = false; loadLog(); } else { $("log").textContent = "—"; }
   };
 
   $("subtitleText").textContent = T.subtitle;
@@ -420,6 +534,7 @@
   $("btnRestart").textContent = T.restart;
   $("btnRefresh").textContent = T.refresh;
   $("btnLog").textContent = T.showLog;
+  $("btnCopy").textContent = T.copy;
 
   if (!bridge()) noBridge();
   // exec is synchronous and blocks this thread, so let the first frame paint

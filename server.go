@@ -11,6 +11,16 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
+)
+
+const (
+	// A sender that crashes mid-transfer would otherwise keep the session alive
+	// forever, and every later prepare-upload would answer 409.
+	sessionIdleTTL = 10 * time.Minute
+	// Files whose declared size is 0 (unknown) still get a hard ceiling so a
+	// broken peer cannot fill the disk.
+	maxUnknownFileSize = int64(8) << 30
 )
 
 // FileDTO is one entry of the sender's file map (v2.2).
@@ -56,6 +66,7 @@ type session struct {
 	senderIP string
 	alias    string
 	files    map[string]*sessionFile
+	lastSeen time.Time
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -80,6 +91,20 @@ func remoteIP(r *http.Request) string {
 		return r.RemoteAddr
 	}
 	return host
+}
+
+// expireSessionLocked drops a session the sender abandoned mid-transfer. The
+// caller must hold a.mu.
+func (a *App) expireSessionLocked() {
+	if a.cur == nil {
+		return
+	}
+	idle := time.Since(a.cur.lastSeen)
+	if idle < sessionIdleTTL {
+		return
+	}
+	log.Printf("session %s: abandoned for %s, dropped", a.cur.id, idle.Round(time.Second))
+	a.cur = nil
 }
 
 // handleRegister answers POST /api/localsend/v2/register. Peers send their own
@@ -146,6 +171,7 @@ func (a *App) handlePrepareUpload(w http.ResponseWriter, r *http.Request) {
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.expireSessionLocked()
 	if a.cur != nil {
 		writeError(w, http.StatusConflict, "Blocked by another session")
 		return
@@ -156,6 +182,7 @@ func (a *App) handlePrepareUpload(w http.ResponseWriter, r *http.Request) {
 		senderIP: remoteIP(r),
 		alias:    req.Info.Alias,
 		files:    make(map[string]*sessionFile, len(req.Files)),
+		lastSeen: time.Now(),
 	}
 	tokens := make(map[string]string, len(req.Files))
 	for id, dto := range req.Files {
@@ -192,6 +219,7 @@ func (a *App) handleUpload(w http.ResponseWriter, r *http.Request) {
 	ip := remoteIP(r)
 
 	a.mu.Lock()
+	a.expireSessionLocked()
 	sess := a.cur
 	if sess == nil || sess.id != sessionID || sess.senderIP != ip {
 		a.mu.Unlock()
@@ -215,6 +243,7 @@ func (a *App) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	file.status = statusInProgress
+	sess.lastSeen = time.Now()
 	dto := file.dto
 	a.mu.Unlock()
 
@@ -228,6 +257,7 @@ func (a *App) handleUpload(w http.ResponseWriter, r *http.Request) {
 	allDone := false
 	a.mu.Lock()
 	if cur := a.cur; cur != nil && cur.id == sessionID {
+		cur.lastSeen = time.Now()
 		if f, ok := cur.files[fileID]; ok {
 			f.status = status
 		}
@@ -255,20 +285,27 @@ func (a *App) handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// handleCancel drops the session.
+// handleCancel drops the session. A sender that dies before calling this leaves
+// the session to expireSessionLocked instead.
 func (a *App) handleCancel(w http.ResponseWriter, r *http.Request) {
 	sessionID := r.URL.Query().Get("sessionId")
+	ip := remoteIP(r)
 	a.mu.Lock()
-	if a.cur != nil && (sessionID == "" || a.cur.id == sessionID) {
-		log.Printf("session %s cancelled by sender", a.cur.id)
-		a.cur = nil
+	if a.cur != nil {
+		// Only the peer that opened the session may cancel it, and an empty
+		// sessionId must not act as a wildcard for strangers on the LAN.
+		match := a.cur.senderIP == ip && (sessionID == "" || a.cur.id == sessionID)
+		if match {
+			log.Printf("session %s cancelled by sender", a.cur.id)
+			a.cur = nil
+		}
 	}
 	a.mu.Unlock()
 	writeEmpty(w, http.StatusOK)
 }
 
 // writeFile copies the request body to the download directory and returns the
-// path written.
+// path written. A file is either complete on disk or not there at all.
 func (a *App) writeFile(body io.Reader, dto FileDTO) (string, error) {
 	rel, err := safeRelPath(dto.FileName)
 	if err != nil {
@@ -278,9 +315,16 @@ func (a *App) writeFile(body io.Reader, dto FileDTO) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 		return "", err
 	}
-	target = uniquePath(target)
 
-	f, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	limit := dto.Size
+	if limit <= 0 {
+		limit = maxUnknownFileSize
+	}
+	// Read one byte past the allowance: that is how an overrun is detected
+	// without ever buffering more than the declared size.
+	src := io.LimitReader(body, limit+1)
+
+	f, written, err := createUnique(target)
 	if err != nil {
 		// Android's FUSE layer can reject writes to some locations; fall back to
 		// the app-private directory rather than dropping the transfer.
@@ -288,25 +332,38 @@ func (a *App) writeFile(body io.Reader, dto FileDTO) (string, error) {
 		if err2 := os.MkdirAll(filepath.Dir(fallback), 0o755); err2 != nil {
 			return "", err
 		}
-		f, err = os.OpenFile(uniquePath(fallback), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		f, written, err = createUnique(fallback)
 		if err != nil {
 			return "", err
 		}
-		target = f.Name()
 	}
-	defer f.Close()
 
-	n, err := io.Copy(f, body)
-	if err != nil {
-		return target, err
+	n, copyErr := io.Copy(f, src)
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if copyErr != nil || syncErr != nil || closeErr != nil {
+		_ = os.Remove(written) // never leave a truncated file behind
+		switch {
+		case copyErr != nil:
+			return "", copyErr
+		case syncErr != nil:
+			return "", syncErr
+		default:
+			return "", closeErr
+		}
+	}
+	if n > limit {
+		_ = os.Remove(written)
+		if dto.Size > 0 {
+			return "", fmt.Errorf("size mismatch: got more than the declared %d bytes", dto.Size)
+		}
+		return "", fmt.Errorf("file exceeds the %s limit", humanBytes(limit))
 	}
 	if dto.Size > 0 && n != dto.Size {
-		return target, fmt.Errorf("size mismatch: got %d, expected %d", n, dto.Size)
+		_ = os.Remove(written)
+		return "", fmt.Errorf("size mismatch: got %d, expected %d", n, dto.Size)
 	}
-	if err := f.Sync(); err != nil {
-		return target, err
-	}
-	return target, nil
+	return written, nil
 }
 
 // safeRelPath turns a sender-supplied name (folders arrive as "dir/file.txt")
@@ -329,22 +386,37 @@ func safeRelPath(name string) (string, error) {
 	return strings.Join(kept, "/"), nil
 }
 
-// uniquePath returns path, or "name (1).ext" style if it already exists.
-func uniquePath(path string) string {
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		return path
+// createUnique creates the file exclusively, adding " (n)" when the name is
+// already taken. O_EXCL matters: two transfers must never open the same path,
+// because the second open would truncate the file the first one is writing.
+func createUnique(path string) (*os.File, string, error) {
+	open := func(p string) (*os.File, error) {
+		return os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	}
+
+	f, err := open(path)
+	if err == nil {
+		return f, path, nil
+	}
+	if !os.IsExist(err) {
+		return nil, "", err
+	}
+
 	dir := filepath.Dir(path)
 	base := filepath.Base(path)
 	ext := filepath.Ext(base)
 	stem := strings.TrimSuffix(base, ext)
 	for i := 1; i < 1000; i++ {
 		candidate := filepath.Join(dir, stem+" ("+strconv.Itoa(i)+")"+ext)
-		if _, err := os.Stat(candidate); os.IsNotExist(err) {
-			return candidate
+		f, err := open(candidate)
+		if err == nil {
+			return f, candidate, nil
+		}
+		if !os.IsExist(err) {
+			return nil, "", err
 		}
 	}
-	return filepath.Join(dir, stem+" ("+strconv.Itoa(len(base))+")"+ext)
+	return nil, "", fmt.Errorf("too many files named %q", base)
 }
 
 func humanBytes(n int64) string {

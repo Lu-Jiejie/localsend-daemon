@@ -9,10 +9,16 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"time"
 )
+
+// Writing the snapshot rewrites a file on flash. Five seconds of uptime is not
+// worth 17 MB a day, so the snapshot is only rewritten this often unless
+// something visible actually changed.
+const stateRefreshInterval = 10 * time.Second
 
 // runtimeSnapshot mirrors what the UI shows in its status card.
 type runtimeSnapshot struct {
@@ -63,6 +69,15 @@ func (a *App) writeRuntime() {
 	// keep its description line in step with the state as well.
 	a.updateDescription(a.descriptionStatus())
 
+	// Skip the write when nothing the UI can see has changed and the file is
+	// still recent; uptime alone is not a reason to touch flash every 5s.
+	sig := fmt.Sprintf("%s|%d|%t|%t|%t", snap.Alias, snap.Port, snap.Serving, snap.Yielding, snap.AppRunning)
+	a.stateMu.Lock()
+	defer a.stateMu.Unlock()
+	if sig == a.stateSig && time.Since(a.stateAt) < stateRefreshInterval {
+		return
+	}
+
 	raw, err := json.MarshalIndent(snap, "", "    ")
 	if err != nil {
 		return
@@ -72,7 +87,11 @@ func (a *App) writeRuntime() {
 	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
 		return
 	}
-	_ = os.Rename(tmp, a.cfg.StateFile)
+	if err := os.Rename(tmp, a.cfg.StateFile); err != nil {
+		return
+	}
+	a.stateSig = sig
+	a.stateAt = time.Now()
 }
 
 // runtimeLoop keeps the snapshot fresh, including the uptime and the "is the

@@ -265,6 +265,11 @@ type App struct {
 	// Last mirror report, so a 10s refresh does not repeat the same lines.
 	mirrorNote string
 	mirrorSig  string
+
+	// Runtime snapshot bookkeeping: skip rewriting an unchanged file to flash.
+	stateMu  sync.Mutex
+	stateSig string
+	stateAt  time.Time
 }
 
 func newApp(cfg Config) *App {

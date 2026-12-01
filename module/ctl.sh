@@ -238,6 +238,8 @@ do_start() {
     if [ ! -x "$bin" ]; then
         log "start: binary missing or not executable: $bin"
         printf 'error: binary not found: %s\n' "$bin" >&2
+        # Nothing is running, so the module list must not keep saying "starting".
+        set_desc "$DESC_STOP"
         return 1
     fi
 

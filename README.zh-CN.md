@@ -40,13 +40,13 @@ LocalSend 的安卓端有个结构性问题：**它只在 App 进程活着的时
 
 ## 安装
 
-到 [Releases](https://github.com/Lu-Jiejie/localsend-daemon/releases/latest) 下载 **`localsend-daemon-v0.5.6.zip`**，在 KernelSU / Magisk / APatch 里"模块 → 从本地安装"刷入。用命令行也行：
+到 [Releases](https://github.com/Lu-Jiejie/localsend-daemon/releases/latest) 下载 **`localsend-daemon-v0.5.7.zip`**，在 KernelSU / Magisk / APatch 里"模块 → 从本地安装"刷入。用命令行也行：
 
 ```bash
-curl -LO https://github.com/Lu-Jiejie/localsend-daemon/releases/latest/download/localsend-daemon-v0.5.6.zip
-adb push localsend-daemon-v0.5.6.zip /sdcard/Download/
-adb shell su -c 'ksud module install /sdcard/Download/localsend-daemon-v0.5.6.zip'        # KernelSU
-adb shell su -c 'magisk --install-module /sdcard/Download/localsend-daemon-v0.5.6.zip'   # Magisk
+curl -LO https://github.com/Lu-Jiejie/localsend-daemon/releases/latest/download/localsend-daemon-v0.5.7.zip
+adb push localsend-daemon-v0.5.7.zip /sdcard/Download/
+adb shell su -c 'ksud module install /sdcard/Download/localsend-daemon-v0.5.7.zip'        # KernelSU
+adb shell su -c 'magisk --install-module /sdcard/Download/localsend-daemon-v0.5.7.zip'   # Magisk
 ```
 
 想自己编译：`pwsh -File build.ps1` 会把同样的 zip 生成到 `dist/`（见[构建](#构建)）。
@@ -76,9 +76,11 @@ serving on :53317 (https) as "…"
 
 ## 控制面板
 
+![控制面板：状态圆点与副标题、三个操作按钮、身份信息与日志](docs/control-panel.jpg)
+
 刷入后有两个开关，背后是同一套逻辑：
 
-- **控制面板**（KernelSU 模块页的 WebUI 入口）：副标题开头的状态圆点——绿色运行中、黄色让位给官方 App（或正在等待守护进程起来）、红色已停止或状态异常——后面跟别名、端口、型号、接收目录、PID、运行时长、最近日志，外加 **启动 / 停止 / 重启** 三个按钮。
+- **控制面板**（KernelSU 模块页的 WebUI 入口）：副标题开头的状态圆点——绿色运行中、黄色让位给官方 App（或正在等待守护进程起来）、红色已停止或状态异常——后面跟别名、端口、型号、接收目录、PID、运行时长、最近日志，外加 **启动 / 停止 / 重启** 三个按钮和一个 **复制** 按钮（把整段日志放进剪贴板，方便直接贴进 issue）。
 - **Action 按钮**（KernelSU / Magisk / APatch 都有）：点一次在"启动"和"停止"之间切换，结果直接打印在管理器里。
 
 圆点说的是**实际情况**：面板把 pid 文件、`/proc` 扫描和配置端口上的监听检查合起来判断，所以状态文件说谎也骗不过它——旧版本刷上来的残留守护进程同样能被认出来，并在下一次"启动"时被接管。
@@ -132,13 +134,14 @@ su -c 'sh /data/adb/modules/localsend_daemon/ctl.sh logs 60'
 
 - **只做接收**：发送仍然交给官方 App（同一身份，随时可用）。
 - **无通知**：传输只记日志；文件不会进相册（`save_to_gallery` 走 MediaStore，只有 App 写得了）。
-- **单会话**：同一时刻只接受一个发送方，与上游行为一致。
+- **单会话**：同一时刻只接受一个发送方，与上游行为一致。发送方中途断掉的会话空闲 10 分钟后自动作废——一次半途而废的传输不会永远挡住下一次。
+- **上传有边界**：只按对方声明的长度写入（对方声明 0 时上限 8 GiB），失败或被截断的上传不会在下载目录里留下残文件。
 - **`quick_save=off` 无法弹窗确认**：那种模式下 App 会问"接收吗"，守护进程没有界面，未设 PIN 时只能直接拒绝（日志会写明原因）。要么把 App 设成 `on`，要么设一个 PIN。
 
 ## 构建
 
 ```powershell
-pwsh -File build.ps1            # 交叉编译 linux/arm64+arm+amd64，打包 dist/localsend-daemon-v0.5.6.zip
+pwsh -File build.ps1            # 交叉编译 linux/arm64+arm+amd64，打包 dist/localsend-daemon-v0.5.7.zip
 pwsh -File build.ps1 -Test      # 附带跑协议冒烟测试（37 项）
 ```
 

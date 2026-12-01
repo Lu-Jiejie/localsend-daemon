@@ -40,13 +40,13 @@ Scope is the receive side of LocalSend protocol v2.2 only — `announce`, `/regi
 
 ## Install
 
-Grab **`localsend-daemon-v0.5.6.zip`** from [Releases](https://github.com/Lu-Jiejie/localsend-daemon/releases/latest) and flash it in KernelSU / Magisk / APatch (*Modules → Install from storage*). From a shell:
+Grab **`localsend-daemon-v0.5.7.zip`** from [Releases](https://github.com/Lu-Jiejie/localsend-daemon/releases/latest) and flash it in KernelSU / Magisk / APatch (*Modules → Install from storage*). From a shell:
 
 ```bash
-curl -LO https://github.com/Lu-Jiejie/localsend-daemon/releases/latest/download/localsend-daemon-v0.5.6.zip
-adb push localsend-daemon-v0.5.6.zip /sdcard/Download/
-adb shell su -c 'ksud module install /sdcard/Download/localsend-daemon-v0.5.6.zip'        # KernelSU
-adb shell su -c 'magisk --install-module /sdcard/Download/localsend-daemon-v0.5.6.zip'   # Magisk
+curl -LO https://github.com/Lu-Jiejie/localsend-daemon/releases/latest/download/localsend-daemon-v0.5.7.zip
+adb push localsend-daemon-v0.5.7.zip /sdcard/Download/
+adb shell su -c 'ksud module install /sdcard/Download/localsend-daemon-v0.5.7.zip'        # KernelSU
+adb shell su -c 'magisk --install-module /sdcard/Download/localsend-daemon-v0.5.7.zip'   # Magisk
 ```
 
 Building from source instead: `pwsh -File build.ps1` writes the same zip into `dist/` (see [Build](#build)).
@@ -76,9 +76,11 @@ Open the app and you should see `official app is running — standing by until i
 
 ## Control panel
 
+![The control panel: status dot and subtitle, three action buttons, the identity card and the log](docs/control-panel.jpg)
+
 Two switches after flashing, both backed by the same logic:
 
-- **Control panel** (the WebUI entry on the KernelSU module page): a status dot leading the subtitle — green running, amber standing by for the app (or waiting for the daemon to come up), red stopped or broken — followed by alias, port, model, destination, PID, uptime and recent log lines, plus **Start / Stop / Restart**.
+- **Control panel** (the WebUI entry on the KernelSU module page): a status dot leading the subtitle — green running, amber standing by for the app (or waiting for the daemon to come up), red stopped or broken — followed by alias, port, model, destination, PID, uptime and recent log lines, plus **Start / Stop / Restart** and **Copy** (takes the whole log to the clipboard, so it can be pasted straight into a bug report).
 - **Action button** (KernelSU, Magisk and APatch all have it): one tap toggles between running and stopped, and prints the resulting status in the manager.
 
 The dot reports what is actually true: the panel combines the pid files with a `/proc` scan and a listen check on the configured port, so a stale state file cannot make it claim a service that is not running — and a daemon left behind by an older release still shows up, and gets adopted on the next start.
@@ -132,13 +134,14 @@ After editing, run `su -c 'pkill -f localsend-daemon'` — the supervisor restar
 
 - **Receive only**: sending stays in the official app (same identity, always available).
 - **No notifications**: transfers are logged only; files do not land in the gallery (`save_to_gallery` goes through MediaStore, which only the app can write to).
-- **One active session**: only one sender at a time, matching upstream behaviour.
+- **One active session**: only one sender at a time, matching upstream behaviour. A sender that dies mid-transfer leaves the session idle for 10 minutes, after which it is dropped — an abandoned transfer cannot block the next one forever.
+- **Uploads are bounded**: a file is written only as far as its declared size (8 GiB when the sender declares 0), and a failed or truncated upload leaves no file behind, so a half-written file never shows up in the download folder.
 - **`quick_save=off` cannot prompt**: the app asks "accept?" in that mode and the daemon has no UI, so without a PIN it simply refuses (with the reason in the log). Either switch the app to `on` or set a PIN.
 
 ## Build
 
 ```powershell
-pwsh -File build.ps1            # cross-compile linux/arm64+arm+amd64, pack dist/localsend-daemon-v0.5.6.zip
+pwsh -File build.ps1            # cross-compile linux/arm64+arm+amd64, pack dist/localsend-daemon-v0.5.7.zip
 pwsh -File build.ps1 -Test      # also run the protocol smoke test (37 checks)
 ```
 
