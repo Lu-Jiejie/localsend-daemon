@@ -33,17 +33,18 @@
     padding: 16px 14px 28px; max-width: 620px; margin: 0 auto;
     -webkit-text-size-adjust: 100%;
   }
-  header { display: flex; align-items: center; gap: 10px; margin-bottom: 4px; }
-  h1 { font-size: 17px; font-weight: 600; margin: 0; letter-spacing: .2px; }
-  .sub { color: var(--muted); font-size: 12.5px; margin: 0 0 16px; }
-  .pill {
-    margin-left: auto; display: inline-flex; align-items: center; gap: 6px;
-    font-size: 12.5px; font-weight: 600; padding: 5px 10px; border-radius: 999px;
-    background: var(--card-2); border: 1px solid var(--line); color: var(--muted);
-    white-space: nowrap;
+  h1 { font-size: 17px; font-weight: 600; margin: 0 0 6px; letter-spacing: .2px; }
+  .sub { color: var(--muted); font-size: 13px; margin: 0 0 16px; }
+  .status {
+    display: inline-flex; align-items: center; gap: 7px;
+    font-weight: 600; color: var(--muted);
   }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+  .status .dot {
+    width: 9px; height: 9px; border-radius: 50%; background: currentColor;
+    box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 18%, transparent);
+  }
   .s-ok { color: var(--ok); } .s-warn { color: var(--warn); } .s-bad { color: var(--bad); }
+  .sep { opacity: .5; margin: 0 6px; }
   .card {
     background: var(--card); border: 1px solid var(--line); border-radius: 14px;
     padding: 14px; margin-bottom: 12px;
@@ -84,11 +85,11 @@
 </style>
 </head>
 <body>
-<header>
-  <h1>LocalSend Daemon</h1>
-  <span class="pill" id="pill"><span class="dot"></span><span id="pillText">…</span></span>
-</header>
-<p class="sub" id="subtitle">Module control</p>
+<h1>LocalSend Daemon</h1>
+<p class="sub">
+  <span class="status" id="status"><span class="dot"></span><span id="statusText">…</span></span>
+  <span class="sep">·</span><span id="subtitleText"></span>
+</p>
 
 <div id="banner" class="banner" hidden></div>
 
@@ -120,9 +121,10 @@
     start: "启动", stop: "停止", restart: "重启", refresh: "刷新",
     info: "状态", log: "日志", showLog: "查看", hideLog: "收起",
     running: "运行中", stopped: "已停止", standby: "让位给官方 App",
-    starting: "启动中…", unknown: "未知", busy: "处理中…",
+    starting: "启动中…", error: "未运行（状态异常）", unknown: "读取中…", busy: "处理中…",
+    errorHint: "状态文件记着“运行中”，但没有找到进程。点上面「启动」即可拉起，或看看日志里最后几行。",
     alias: "别名", port: "端口", protocol: "协议", model: "型号",
-    dir: "接收目录", mirror: "镜像 App 设置", yield: "让位模式",
+    dir: "接收目录", mirror: "镜像 App 设置", yield: "让位模式", supervised: "看门狗",
     pid: "进程", uptime: "运行时长", fingerprint: "指纹", updated: "更新于",
     on: "开", off: "关", yes: "是", no: "否",
     noBridge: "当前界面拿不到 root shell 桥，按钮无法使用。可以在模块管理器里点 Action 按钮，或在终端执行：",
@@ -132,9 +134,10 @@
     start: "Start", stop: "Stop", restart: "Restart", refresh: "Refresh",
     info: "Status", log: "Log", showLog: "Show", hideLog: "Hide",
     running: "Running", stopped: "Stopped", standby: "Standing by for the app",
-    starting: "Starting…", unknown: "Unknown", busy: "Working…",
+    starting: "Starting…", error: "Not running (stale state)", unknown: "Loading…", busy: "Working…",
+    errorHint: "The state file says \"running\" but no process was found. Tap Start above, or check the last log lines.",
     alias: "Alias", port: "Port", protocol: "Protocol", model: "Model",
-    dir: "Save to", mirror: "Mirror app settings", yield: "Yield to app",
+    dir: "Save to", mirror: "Mirror app settings", yield: "Yield to app", supervised: "Supervisor",
     pid: "PID", uptime: "Uptime", fingerprint: "Fingerprint", updated: "Updated",
     on: "on", off: "off", yes: "yes", no: "no",
     noBridge: "This WebView has no root shell bridge, so the buttons cannot work. Use the module's Action button, or run:",
@@ -154,8 +157,8 @@
 
   var $ = function (id) { return document.getElementById(id); };
   var logVisible = false;
-  var timer = null;
   var working = false;
+  var lastState = "";
 
   function bridge() {
     var c = [window.ksu, window.ksud, window.KernelSU, window.kernelsu];
@@ -186,12 +189,17 @@
     el._t = setTimeout(function () { el.classList.remove("show"); }, 1800);
   }
 
-  function noBridge() {
+  function showBanner(html) {
     var b = $("banner");
+    if (!html) { b.hidden = true; b.innerHTML = ""; return; }
     b.hidden = false;
-    b.innerHTML = T.noBridge + "<br><code>sh " + MODDIR + "/ctl.sh start</code> " +
-                  "<code>sh " + MODDIR + "/ctl.sh stop</code> " +
-                  "<code>sh " + MODDIR + "/ctl.sh status</code>";
+    b.innerHTML = html;
+  }
+
+  function noBridge() {
+    showBanner(T.noBridge + "<br><code>sh " + MODDIR + "/ctl.sh start</code> " +
+               "<code>sh " + MODDIR + "/ctl.sh stop</code> " +
+               "<code>sh " + MODDIR + "/ctl.sh status</code>");
     ["btnStart", "btnStop", "btnRestart"].forEach(function (id) { $(id).disabled = true; });
   }
 
@@ -212,29 +220,45 @@
     return [dt, dd];
   }
 
+  // The pill text comes from ctl.sh's computed "effective" state, which is
+  // based on the processes that actually exist — not on what the state file
+  // claims. That is what keeps a stale "running" from reading as healthy.
+  function statusOf(data) {
+    var eff = data.effective || "";
+    if (!eff) {
+      if (data.state === "stopped") eff = "stopped";
+      else if (data.daemon_pid > 0) eff = "running";
+      else if (data.supervisor_pid > 0) eff = "starting";
+      else eff = "error";
+    }
+    switch (eff) {
+      case "running":  return { text: T.running,  cls: "s-ok" };
+      case "standby":  return { text: T.standby,  cls: "s-warn" };
+      case "starting": return { text: T.starting, cls: "s-warn" };
+      case "stopped":  return { text: T.stopped,  cls: "s-bad" };
+      case "error":    return { text: T.error,    cls: "s-bad" };
+      default:         return { text: T.unknown,  cls: "" };
+    }
+  }
+
   function render(data) {
     var rt = data.runtime || null;
-    var alive = data.daemon_pid > 0;
-    var state = data.state;
-    var label = T.unknown, cls = "";
+    var st = statusOf(data);
+    var eff = data.effective || "";
 
-    if (state === "stopped" || (!alive && state !== "running")) {
-      label = T.stopped; cls = "s-bad";
-    } else if (!alive) {
-      label = T.starting; cls = "s-warn";
-    } else if (rt && rt.yielding) {
-      label = T.standby; cls = "s-warn";
-    } else if (rt && rt.serving) {
-      label = T.running; cls = "s-ok";
-    } else {
-      label = T.starting; cls = "s-warn";
-    }
+    $("status").className = "status " + st.cls;
+    $("statusText").textContent = st.text;
+    lastState = eff;
 
-    $("pill").className = "pill " + cls;
-    $("pillText").textContent = label;
-    $("btnStart").disabled = working || alive;
-    $("btnStop").disabled = working || (!alive && state === "stopped");
+    $("btnStart").disabled = working || eff === "running" || eff === "standby" || eff === "starting";
+    $("btnStop").disabled = working || eff === "stopped" || eff === "error";
     $("btnRestart").disabled = working;
+
+    if (eff === "error") {
+      showBanner(T.errorHint);
+    } else if (bridge()) {
+      showBanner("");
+    }
 
     var info = $("info");
     info.innerHTML = "";
@@ -249,6 +273,7 @@
       parts = parts.concat(row(T.yield, rt.yielding ? T.yes : T.no));
     }
     parts = parts.concat(row(T.pid, data.daemon_pid > 0 ? data.daemon_pid : "—", true));
+    parts = parts.concat(row(T.supervised, data.supervised ? T.yes : T.no));
     if (rt) {
       parts = parts.concat(row(T.uptime, fmtUptime(rt.uptime_seconds)));
       parts = parts.concat(row(T.fingerprint, (rt.fingerprint || "").slice(0, 16) || "—", true));
@@ -279,23 +304,23 @@
     }).catch(function () {});
   }
 
-  function act(cmd, okMsg) {
+  function act(cmd) {
     if (working) return;
     working = true;
-    $("pillText").textContent = T.busy;
-    sh(CTL + " " + cmd).then(function (err) {
-      toast(okMsg || T.done);
+    $("statusText").textContent = T.busy;
+    sh(CTL + " " + cmd).then(function () {
+      toast(T.done);
     }).catch(function () {
       toast(T.failed);
     }).then(function () {
       working = false;
-      setTimeout(refresh, 700);
+      setTimeout(refresh, 600);
     });
   }
 
-  $("btnStart").onclick = function () { act("start", T.done); };
-  $("btnStop").onclick = function () { act("stop", T.done); };
-  $("btnRestart").onclick = function () { act("restart", T.done); };
+  $("btnStart").onclick = function () { act("start"); };
+  $("btnStop").onclick = function () { act("stop"); };
+  $("btnRestart").onclick = function () { act("restart"); };
   $("btnRefresh").onclick = function () { refresh(); };
   $("btnLog").onclick = function () {
     logVisible = !logVisible;
@@ -303,7 +328,8 @@
     if (logVisible) loadLog(); else $("log").textContent = "—";
   };
 
-  $("subtitle").textContent = T.subtitle;
+  $("subtitleText").textContent = T.subtitle;
+  $("statusText").textContent = T.unknown;
   $("hInfo").textContent = T.info;
   $("hLog").textContent = T.log;
   $("btnStart").textContent = T.start;
@@ -315,7 +341,7 @@
   if (!bridge()) noBridge();
   refresh();
 
-  timer = setInterval(function () {
+  setInterval(function () {
     if (document.hidden) return;
     refresh();
   }, 5000);

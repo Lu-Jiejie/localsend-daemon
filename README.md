@@ -78,8 +78,10 @@ Open the app and you should see `official app is running — standing by until i
 
 Two switches after flashing, both backed by the same logic:
 
-- **Control panel** (the WebUI entry on the KernelSU module page): a status pill (running / stopped / standing by for the app), alias, port, model, destination, PID, uptime and recent log lines, plus **Start / Stop / Restart**.
+- **Control panel** (the WebUI entry on the KernelSU module page): a status dot leading the subtitle — green running, amber standing by for the app (or waiting for the daemon to come up), red stopped or broken — followed by alias, port, model, destination, PID, uptime and recent log lines, plus **Start / Stop / Restart**.
 - **Action button** (KernelSU, Magisk and APatch all have it): one tap toggles between running and stopped, and prints the resulting status in the manager.
+
+The dot reports what is actually true: the panel combines the pid files with a `/proc` scan and a listen check on the configured port, so a stale state file cannot make it claim a service that is not running — and a daemon left behind by an older release still shows up, and gets adopted on the next start.
 
 It is the same `ctl.sh` underneath, so a shell works too:
 
@@ -161,6 +163,8 @@ test_smoke.py      protocol smoke test (37 checks: status codes, traversal, dupl
 mirror_test.go     Go unit tests (destination mapping, accept policy)
 model_test.go      Go unit test (model matches the app: brand, Pascal-cased)
 tls_check.py       verifies the served certificate matches the app fingerprint using a real settings.json
+test_ctl.sh        control-plane test: start/stop/toggle, port release, yielding, orphan adoption, stale state
+test_webui.mjs     control-panel render test (node, DOM stub): one case per status state, both languages
 build.ps1          cross-compile + module zip
 ```
 
