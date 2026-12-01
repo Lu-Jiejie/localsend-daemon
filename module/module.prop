@@ -1,0 +1,6 @@
+id=localsend_recv
+name=LocalSend 常驻接收
+version=v0.1.0
+versionCode=1
+author=localsend-recv
+description=让安卓设备 7x24 可被 LocalSend 发现并接收文件，无需打开官方 App。以 root 守护进程(不占用 App 生命周期)监听 LocalSend v2.2 协议，纯 HTTP、无依赖、约 3MB。收发端口默认 53317，与官方 App 冲突时请把官方 App 的端口改掉或在 /data/adb/localsend-recv/config.json 里改本模块端口。
