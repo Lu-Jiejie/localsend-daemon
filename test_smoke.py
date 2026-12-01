@@ -89,6 +89,7 @@ MIRROR_PREFS = """<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
     <string name="flutter.ls_quick_save">paired</string>
     <string name="flutter.ls_receive_pin">4321</string>
     <string name="flutter.ls_security_context">{{"privateKey":"","publicKey":"","certificate":"","certificateHash":"{fp}"}}</string>
+    <string name="flutter.ls_destination">{dest}</string>
     <set name="flutter.ls_favorites">
         <string>{{"id":"fav-1","fingerprint":"{fav}","ip":"192.168.0.5","port":53317,"alias":"PC","customAlias":false}}</string>
     </set>
@@ -105,13 +106,15 @@ def mirror_checks(exe, workdir):
     port = free_port()
     fp = "0123456789ABCDEF0123456789ABCDEF"
     fav = "AAAABBBBCCCCDDDDEEEEFFFF00001111"
+    app_dest = os.path.join(workdir, "appdest")
     prefs = os.path.join(workdir, "FlutterSharedPreferences.xml")
     with open(prefs, "w", encoding="utf-8") as f:
-        f.write(MIRROR_PREFS.format(port=port, fp=fp, fav=fav))
+        f.write(MIRROR_PREFS.format(port=port, fp=fp, fav=fav, dest=app_dest))
 
     cfg = os.path.join(workdir, "config_mirror.json")
     with open(cfg, "w", encoding="utf-8") as f:
-        json.dump({"download_dir": os.path.join(workdir, "dl3")}, f)
+        # no download_dir: the app's "save to folder" setting must win
+        json.dump({}, f)
 
     log = open(os.path.join(workdir, "daemon_mirror.log"), "w", encoding="utf-8")
     proc = subprocess.Popen(
@@ -141,8 +144,22 @@ def mirror_checks(exe, workdir):
         check("mirror: quick_save=paired rejects a non-favorite -> 403", status == 403, str(status))
 
         blocked = dict(sender, fingerprint=fav)
-        status, raw = request("POST", port, f"/api/localsend/v2/prepare-upload?pin=4321", {"info": blocked, "files": files})
+        status, raw = request("POST", port, f"/api/localsend/v2/prepare-upload?pin=4321", {"info": sender, "files": files})
         check("mirror: quick_save=paired accepts a favorite -> 200", status == 200, f"{status} {raw[:120]}")
+
+        payload = json_of(raw) or {}
+        tokens = payload.get("files", {})
+        session = payload.get("sessionId", "")
+        body = "hi"
+        status, _ = request(
+            "POST", port,
+            f"/api/localsend/v2/upload?sessionId={session}&fileId=1&token={tokens.get('1', '')}",
+            body.encode(),
+            ctype="application/octet-stream",
+        )
+        check("mirror: upload accepted", status == 200, str(status))
+        landed = os.path.isfile(os.path.join(app_dest, "x.txt"))
+        check("mirror: the app's destination is used", landed, app_dest)
     finally:
         proc.terminate()
         log.close()

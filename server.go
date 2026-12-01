@@ -274,7 +274,7 @@ func (a *App) writeFile(body io.Reader, dto FileDTO) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	target := filepath.Join(a.cfg.DownloadDir, filepath.FromSlash(rel))
+	target := filepath.Join(a.downloadDir(), filepath.FromSlash(rel))
 	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 		return "", err
 	}

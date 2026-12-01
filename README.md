@@ -31,6 +31,7 @@
 | 快传模式 | `off` / `on` / `paired`（只对收藏设备自动接收） |
 | 收藏设备 | `paired` 模式下的白名单 |
 | 网络黑/白名单 | 不匹配黑名单、且满足白名单才放行 |
+| 接收目录 | App 里「保存到文件夹」选的位置（`/storage/emulated/N/…` 自动换成 root 能写的 `/data/media/N/…`） |
 | 设备型号/类型 | 电脑端图标与描述所用 |
 
 于是：
@@ -63,8 +64,8 @@
 ## 构建
 
 ```powershell
-pwsh -File build.ps1            # 生成 dist/localsend-recv-v0.2.0.zip
-pwsh -File build.ps1 -Test      # 顺带在电脑上跑一遍协议冒烟测试（34 项）
+pwsh -File build.ps1            # 生成 dist/localsend-recv-v0.3.0.zip
+pwsh -File build.ps1 -Test      # 顺带在电脑上跑一遍协议冒烟测试（36 项）
 ```
 
 产物是可直接刷入的模块 zip（arm64 / arm / amd64 三个二进制都打进去了，开机按 ABI 自动选）。
@@ -72,9 +73,9 @@ pwsh -File build.ps1 -Test      # 顺带在电脑上跑一遍协议冒烟测试�
 ## 安装
 
 ```bash
-adb push dist/localsend-recv-v0.2.0.zip /sdcard/Download/
-adb shell su -c 'ksud module install /sdcard/Download/localsend-recv-v0.2.0.zip'          # KernelSU
-adb shell su -c 'magisk --install-module /sdcard/Download/localsend-recv-v0.2.0.zip'     # Magisk
+adb push dist/localsend-recv-v0.3.0.zip /sdcard/Download/
+adb shell su -c 'ksud module install /sdcard/Download/localsend-recv-v0.3.0.zip'          # KernelSU
+adb shell su -c 'magisk --install-module /sdcard/Download/localsend-recv-v0.3.0.zip'     # Magisk
 ```
 
 重启手机（或手动 `su -c 'sh /data/adb/modules/localsend_recv/service.sh'` 立即启动）。
@@ -103,15 +104,20 @@ serving on :53317 (https) as "…"
 
 打开官方 App 时出现 `official app is running — standing by until it exits`，划掉 App 后回到 `official app is gone — taking the port back` 与 `serving on :…`。
 
-## 配置
+## 配置：只有一份，就是 App
 
-正常情况下**不需要碰它** —— 身份与放行规则都来自 App。只有接收目录这类 App 里没有对应项的东西才写在这里：`/data/adb/localsend-recv/config.json`
+**没有"第二套配置"**。别名、端口、协议、PIN、快传模式、收藏、黑白名单、接收目录 —— 全部读官方 App 的设置，改 App 即可（10 秒内生效，不用重启模块）。
+
+模块自己**不需要**任何配置文件。`/data/adb/localsend-recv/config.json` 只在两种情况下降级存在：
+
+- 你没装 / 卸载了官方 App，镜像不到东西时，用里面的 `alias`/`port`/`fingerprint` 当后备；
+- 你想临时覆盖某个值（例如把 `announce_seconds` 调小、或 `download_dir` 指到别处）。
 
 ```json
 {
     "alias": "常驻接收",
     "port": 53317,
-    "download_dir": "/data/media/0/Download/LocalSend",
+    "download_dir": "",
     "pin": "",
     "fingerprint": "",
     "device_model": "Pixel 8",
@@ -124,9 +130,9 @@ serving on :53317 (https) as "…"
 
 | 字段 | 说明 |
 | --- | --- |
+| `download_dir` | 留空 = 跟随 App 的「保存到文件夹」；填了则覆盖 |
 | `mirror_app` | 默认 `true`。关闭后不再读 App 配置，改用自己的 `alias`/`port`/`fingerprint`/`pin`（电脑端会是另一台设备） |
 | `yield_to_app` | 默认 `true`。关闭后 App 打开时也不交还端口（App 会绑不上端口） |
-| `download_dir` | 接收目录。默认 `/data/media/0/Download/LocalSend`，走 `/data/media/0` 以绕开 FUSE 层权限问题 |
 | `pin` / `alias` / `port` / `fingerprint` / `device_model` / `device_type` | 仅在 `mirror_app=false` 时生效 |
 | `announce_seconds` | 组播公告间隔（秒），默认 10 |
 | `app_package` / `app_prefs` | 需要时改读别的包 / 别的路径 |
@@ -140,7 +146,7 @@ serving on :53317 (https) as "…"
 - **无进度通知**：接收过程只在日志里体现，手机上不会弹通知。
 - **单活跃会话**：同一时刻只接收一台设备的发送（与官方行为一致）。
 - **`quick_save=off` 时无法弹窗确认**：官方 App 在 `off` 模式会问你 "接受吗"，守护进程没有界面 —— 这种情况下没设 PIN 就直接拒绝（日志会写明原因）。要收文件就把 App 改成 `on`（总是接收），或设 PIN。
-- **接收目录不镜像 App**：落盘位置由 `download_dir` 决定，不是 App 里选的目录。
+- **"保存到相册"不镜像**：App 的 `save_to_gallery` 走 MediaStore，只有 App 自己能登记；文件仍然会落到接收目录里，只是不会出现在系统相册中。
 - **组播接收可能被 Wi-Fi 驱动过滤**（熄屏时尤甚）：此时守护进程退化成"只发公告"，不影响被发现 —— 电脑端听到公告后会主动回连本机（已实测）。
 
 ## 卸载
@@ -157,7 +163,8 @@ module/            Magisk/KernelSU 模块骨架
   module.prop      模块元信息
   service.sh       开机脚本：按 ABI 选二进制、首启生成 config、看门狗循环
   uninstall.sh     卸载清理
-test_smoke.py      协议冒烟测试（34 项：错误码/路径穿越/重名/size 校验/镜像/让位）
+test_smoke.py      协议冒烟测试（36 项：错误码/路径穿越/重名/size 校验/镜像/让位）
+mirror_test.go     Go 单元测试（接收目录映射、放行策略）
 tls_check.py       用真实 settings.json 校验 TLS 证书与 App 指纹一致
 build.ps1          交叉编译 + 打包模块 zip
 ```

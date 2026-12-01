@@ -66,6 +66,10 @@ type Config struct {
 	// SimulateAppFile stands in for "the app is running" while the file exists,
 	// which makes the yield/standby behaviour testable off-device.
 	SimulateAppFile string `json:"simulate_app_file"`
+
+	// dirFromConfig records whether download_dir was set explicitly; otherwise
+	// the app's own destination is mirrored.
+	dirFromConfig bool
 }
 
 func defaultConfig() Config {
@@ -127,6 +131,12 @@ func loadConfig(path string) (Config, error) {
 	}
 	if cfg.AppPackage == "" {
 		cfg.AppPackage = defaultAppPackage
+	}
+	var explicit struct {
+		DownloadDir *string `json:"download_dir"`
+	}
+	if json.Unmarshal(raw, &explicit) == nil && explicit.DownloadDir != nil && *explicit.DownloadDir != "" {
+		cfg.dirFromConfig = true
 	}
 	return cfg, nil
 }
@@ -207,10 +217,11 @@ type App struct {
 	self     DeviceInfo   // current identity we advertise
 	serving  bool         // HTTP listener is up
 	yielding bool         // standing by for the official app
+	dir      string       // effective download directory
 }
 
 func newApp(cfg Config) *App {
-	a := &App{cfg: cfg, start: time.Now()}
+	a := &App{cfg: cfg, start: time.Now(), dir: cfg.DownloadDir}
 	a.self = DeviceInfo{
 		Alias:       cfg.Alias,
 		Version:     protocolVersion,
@@ -252,6 +263,7 @@ func main() {
 	}
 	if *dirOverride != "" {
 		cfg.DownloadDir = *dirOverride
+		cfg.dirFromConfig = true
 	}
 	if *prefsOverride != "" {
 		cfg.AppPrefs = *prefsOverride
@@ -299,8 +311,8 @@ func (a *App) routes() *http.ServeMux {
 		}
 		self, set := a.snapshot()
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		fmt.Fprintf(w, "localsend-recv (%s)\nalias: %s\nfingerprint: %s\nport: %d\nprotocol: %s\nuptime: %s\n",
-			protocolVersion, self.Alias, self.Fingerprint, self.Port, self.Protocol,
+		fmt.Fprintf(w, "localsend-recv (%s)\nalias: %s\nfingerprint: %s\nport: %d\nprotocol: %s\ndownload dir: %s\nuptime: %s\n",
+			protocolVersion, self.Alias, self.Fingerprint, self.Port, self.Protocol, a.downloadDir(),
 			time.Since(a.start).Round(time.Second))
 		if set != nil {
 			fmt.Fprintf(w, "settings: %s\nquick save: %s\nreceive pin: %v\nfavorites: %d\n",
@@ -353,16 +365,44 @@ func (a *App) refresh() bool {
 		}
 	}
 
+	dir := a.cfg.DownloadDir
+	if set != nil && !a.cfg.dirFromConfig {
+		if mirrored := set.receiveDir(); mirrored != "" {
+			dir = mirrored
+		}
+	}
+
 	a.mu.Lock()
 	changed := a.self.Port != next.Port || a.self.Protocol != next.Protocol || a.self.Fingerprint != next.Fingerprint
+	dirChanged := a.dir != dir
+	a.dir = dir
 	a.set = set
 	a.self = next
 	a.mu.Unlock()
+
+	if dirChanged {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			log.Printf("warning: cannot use download dir %s: %v (falling back to %s)", dir, err, defaultDownloadDir())
+			a.mu.Lock()
+			a.dir = defaultDownloadDir()
+			a.mu.Unlock()
+			_ = os.MkdirAll(defaultDownloadDir(), 0o755)
+		} else {
+			log.Printf("download dir: %s", dir)
+		}
+	}
 
 	if set != nil {
 		set.logSummary()
 	}
 	return changed
+}
+
+// downloadDir is where received files land right now.
+func (a *App) downloadDir() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.dir
 }
 
 func (a *App) snapshot() (DeviceInfo, *appSettings) {

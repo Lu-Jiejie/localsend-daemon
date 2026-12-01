@@ -28,7 +28,7 @@ if [ ! -f "$DATA/config.json" ]; then
 {
     "alias": "常驻接收",
     "port": 53317,
-    "download_dir": "/data/media/0/Download/LocalSend",
+    "download_dir": "",
     "pin": "",
     "fingerprint": "",
     "device_model": "$MODEL",

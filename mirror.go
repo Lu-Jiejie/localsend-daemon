@@ -80,6 +80,7 @@ type appSettings struct {
 	Favorites   map[string]bool // fingerprints auto-accepted in "paired" mode
 	Whitelist   []string
 	Blacklist   []string
+	Destination string // ls_destination, as the app stores it
 	Source      string // file the settings were read from
 }
 
@@ -155,6 +156,7 @@ func parseAppSettings(raw []byte) (*appSettings, error) {
 		Favorites:   map[string]bool{},
 		Whitelist:   sets["ls_network_whitelist"],
 		Blacklist:   sets["ls_network_blacklist"],
+		Destination: strs["ls_destination"],
 	}
 	if s.Alias == "" {
 		return nil, fmt.Errorf("no ls_alias in settings")
@@ -314,6 +316,27 @@ func appProcessRunning(pkg string) bool {
 	return false
 }
 
+// receiveDir translates the app's "save to folder" setting into a path this
+// root daemon can actually write. Android hands apps a FUSE view
+// (/storage/emulated/0) that root does not get to write through, so the same
+// directory is addressed directly under /data/media.
+func (s *appSettings) receiveDir() string {
+	dest := strings.TrimSpace(s.Destination)
+	if dest == "" {
+		return ""
+	}
+	mapped := dest
+	switch {
+	case strings.HasPrefix(dest, "/storage/emulated/"):
+		mapped = "/data/media/" + strings.TrimPrefix(dest, "/storage/emulated/")
+	case strings.HasPrefix(dest, "/storage/self/primary"):
+		mapped = "/data/media/0" + strings.TrimPrefix(dest, "/storage/self/primary")
+	case strings.HasPrefix(dest, "/sdcard"):
+		mapped = "/data/media/0" + strings.TrimPrefix(dest, "/sdcard")
+	}
+	return strings.TrimRight(mapped, "/")
+}
+
 // advertiseProtocol is what we put in announcements.
 func (s *appSettings) advertiseProtocol() string {
 	if s.HTTPS {
@@ -323,9 +346,9 @@ func (s *appSettings) advertiseProtocol() string {
 }
 
 func (s *appSettings) logSummary() {
-	log.Printf("mirroring app settings from %s: alias=%q fingerprint=%s port=%d tls=%v pin=%v quickSave=%s favorites=%d whitelist=%d blacklist=%d",
+	log.Printf("mirroring app settings from %s: alias=%q fingerprint=%s port=%d tls=%v pin=%v quickSave=%s favorites=%d whitelist=%d blacklist=%d dir=%q",
 		s.Source, s.Alias, shortFingerprint(s.Fingerprint), s.Port, s.HTTPS,
-		s.Pin != "", s.QuickSave, len(s.Favorites), len(s.Whitelist), len(s.Blacklist))
+		s.Pin != "", s.QuickSave, len(s.Favorites), len(s.Whitelist), len(s.Blacklist), s.receiveDir())
 }
 
 func shortFingerprint(fp string) string {
