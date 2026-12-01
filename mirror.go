@@ -13,12 +13,13 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
-	"log"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -297,7 +298,11 @@ func matchAny(entries []string, ip string) bool {
 // process cannot change its cmdline, so each pid is inspected once and
 // remembered; entries expire so a recycled pid is looked at again. This keeps
 // the per-tick cost at one directory read instead of one file read per process.
+//
+// The yield loop and the runtime snapshot both ask, from different goroutines,
+// so the bookkeeping is behind a mutex.
 type procWatch struct {
+	mu      sync.Mutex
 	pkg     string
 	memo    map[string]procEntry
 	matched string
@@ -317,6 +322,8 @@ func (w *procWatch) running() bool { return w.pid() != "" }
 
 // pid returns the app's pid, or "" when it is not running.
 func (w *procWatch) pid() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if w.matched != "" {
 		if _, err := os.Stat("/proc/" + w.matched); err == nil {
 			return w.matched
@@ -380,6 +387,12 @@ func (s *appSettings) receiveDir() string {
 	if dest == "" {
 		return ""
 	}
+	if strings.HasPrefix(dest, "content://") {
+		if mapped := safPath(dest); mapped != "" {
+			return strings.TrimRight(mapped, "/")
+		}
+		return ""
+	}
 	mapped := dest
 	switch {
 	case strings.HasPrefix(dest, "/storage/emulated/"):
@@ -392,6 +405,39 @@ func (s *appSettings) receiveDir() string {
 	return strings.TrimRight(mapped, "/")
 }
 
+// safPath turns a Storage Access Framework tree URI into the directory behind
+// it, e.g. content://com.android.externalstorage.documents/tree/primary:Download/LocalSend
+// becomes /data/media/0/Download/LocalSend. Unknown providers yield "".
+func safPath(uri string) string {
+	const external = "content://com.android.externalstorage.documents/"
+	rest := strings.TrimPrefix(uri, external)
+	if rest == uri {
+		return ""
+	}
+	// Tree URIs may carry a tree/ or document/ tail; only the doc id matters.
+	rest = strings.TrimPrefix(rest, "tree/")
+	rest = strings.TrimPrefix(rest, "document/")
+	if i := strings.Index(rest, "/document/"); i >= 0 {
+		rest = rest[:i]
+	}
+	if decoded, err := url.PathUnescape(rest); err == nil {
+		rest = decoded
+	}
+	volume, rel, ok := strings.Cut(rest, ":")
+	if !ok || volume == "" {
+		return ""
+	}
+	if volume == "primary" {
+		volume = "0"
+	}
+	base := "/data/media/" + volume
+	rel = strings.Trim(rel, "/")
+	if rel == "" {
+		return base
+	}
+	return base + "/" + rel
+}
+
 // advertiseProtocol is what we put in announcements.
 func (s *appSettings) advertiseProtocol() string {
 	if s.HTTPS {
@@ -400,8 +446,10 @@ func (s *appSettings) advertiseProtocol() string {
 	return "http"
 }
 
-func (s *appSettings) logSummary() {
-	log.Printf("mirroring app settings from %s: alias=%q fingerprint=%s port=%d tls=%v pin=%v quickSave=%s favorites=%d whitelist=%d blacklist=%d dir=%q",
+// summary is the one-line report of what was mirrored, also used to detect
+// changes so the same line is not logged every refresh.
+func (s *appSettings) summary() string {
+	return fmt.Sprintf("mirroring app settings from %s: alias=%q fingerprint=%s port=%d tls=%v pin=%v quickSave=%s favorites=%d whitelist=%d blacklist=%d dir=%q",
 		s.Source, s.Alias, shortFingerprint(s.Fingerprint), s.Port, s.HTTPS,
 		s.Pin != "", s.QuickSave, len(s.Favorites), len(s.Whitelist), len(s.Blacklist), s.receiveDir())
 }

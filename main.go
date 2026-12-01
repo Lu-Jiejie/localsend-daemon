@@ -261,6 +261,10 @@ type App struct {
 	yielding bool         // standing by for the official app
 	dir      string       // effective download directory
 	watch    *procWatch   // memoised "is the official app running" probe
+
+	// Last mirror report, so a 10s refresh does not repeat the same lines.
+	mirrorNote string
+	mirrorSig  string
 }
 
 func newApp(cfg Config) *App {
@@ -391,8 +395,13 @@ func (a *App) refresh() bool {
 	if a.cfg.MirrorApp {
 		loaded, err := loadAppSettings(a.cfg.AppPackage, a.cfg.AppPrefs)
 		if err != nil {
-			log.Printf("mirror unavailable: %v", err)
+			// refresh runs every few seconds; say it once, not forever.
+			if note := err.Error(); note != a.mirrorNote {
+				a.mirrorNote = note
+				log.Printf("mirror unavailable: %v", err)
+			}
 		} else {
+			a.mirrorNote = ""
 			set = loaded
 		}
 	}
@@ -462,7 +471,10 @@ func (a *App) refresh() bool {
 	}
 
 	if set != nil {
-		set.logSummary()
+		if sig := set.summary(); sig != a.mirrorSig {
+			a.mirrorSig = sig
+			log.Print(sig)
+		}
 	}
 	a.writeRuntime()
 	return changed

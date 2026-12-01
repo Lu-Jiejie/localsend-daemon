@@ -40,13 +40,13 @@ LocalSend 的安卓端有个结构性问题：**它只在 App 进程活着的时
 
 ## 安装
 
-到 [Releases](https://github.com/Lu-Jiejie/localsend-daemon/releases/latest) 下载 **`localsend-daemon-v0.5.5.zip`**，在 KernelSU / Magisk / APatch 里"模块 → 从本地安装"刷入。用命令行也行：
+到 [Releases](https://github.com/Lu-Jiejie/localsend-daemon/releases/latest) 下载 **`localsend-daemon-v0.5.6.zip`**，在 KernelSU / Magisk / APatch 里"模块 → 从本地安装"刷入。用命令行也行：
 
 ```bash
-curl -LO https://github.com/Lu-Jiejie/localsend-daemon/releases/latest/download/localsend-daemon-v0.5.5.zip
-adb push localsend-daemon-v0.5.5.zip /sdcard/Download/
-adb shell su -c 'ksud module install /sdcard/Download/localsend-daemon-v0.5.5.zip'        # KernelSU
-adb shell su -c 'magisk --install-module /sdcard/Download/localsend-daemon-v0.5.5.zip'   # Magisk
+curl -LO https://github.com/Lu-Jiejie/localsend-daemon/releases/latest/download/localsend-daemon-v0.5.6.zip
+adb push localsend-daemon-v0.5.6.zip /sdcard/Download/
+adb shell su -c 'ksud module install /sdcard/Download/localsend-daemon-v0.5.6.zip'        # KernelSU
+adb shell su -c 'magisk --install-module /sdcard/Download/localsend-daemon-v0.5.6.zip'   # Magisk
 ```
 
 想自己编译：`pwsh -File build.ps1` 会把同样的 zip 生成到 `dist/`（见[构建](#构建)）。
@@ -138,7 +138,7 @@ su -c 'sh /data/adb/modules/localsend_daemon/ctl.sh logs 60'
 ## 构建
 
 ```powershell
-pwsh -File build.ps1            # 交叉编译 linux/arm64+arm+amd64，打包 dist/localsend-daemon-v0.5.5.zip
+pwsh -File build.ps1            # 交叉编译 linux/arm64+arm+amd64，打包 dist/localsend-daemon-v0.5.6.zip
 pwsh -File build.ps1 -Test      # 附带跑协议冒烟测试（37 项）
 ```
 

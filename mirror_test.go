@@ -2,6 +2,7 @@ package main
 
 import (
 	"runtime"
+	"sync"
 	"testing"
 )
 
@@ -18,6 +19,13 @@ func TestReceiveDirMapping(t *testing.T) {
 		{"/sdcard/Download/x", "/data/media/0/Download/x"},
 		{"/storage/self/primary/DCIM/y", "/data/media/0/DCIM/y"},
 		{"/storage/emulated/0/Download/", "/data/media/0/Download"},
+		// The app stores a SAF tree URI when the folder was picked in the system
+		// picker; root cannot mkdir "content:/", so it has to be resolved.
+		{"content://com.android.externalstorage.documents/tree/primary:Download/LocalSend", "/data/media/0/Download/LocalSend"},
+		{"content://com.android.externalstorage.documents/tree/primary%3ADownload%2FLocalSend", "/data/media/0/Download/LocalSend"},
+		{"content://com.android.externalstorage.documents/tree/1A2B-3C4D:Pictures/in", "/data/media/1A2B-3C4D/Pictures/in"},
+		{"content://com.android.externalstorage.documents/tree/primary:Download/document/primary:Download", "/data/media/0/Download"},
+		{"content://com.android.providers.downloads.documents/tree/raw:Download", ""},
 	}
 	for _, c := range cases {
 		s := &appSettings{Destination: c.dest}
@@ -83,4 +91,22 @@ func TestProcWatch(t *testing.T) {
 	if got := newProcWatch("no-such-package-xyzq").pid(); got != "" {
 		t.Errorf("expected no match, got %q", got)
 	}
+}
+
+// The yield loop and the runtime snapshot ask from different goroutines; both
+// used to write the memo map and crashed the daemon with "concurrent map read
+// and map write". Run with -race to keep it that way.
+func TestProcWatchConcurrent(t *testing.T) {
+	w := newProcWatch("localsend-daemon")
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				w.running()
+			}
+		}()
+	}
+	wg.Wait()
 }
