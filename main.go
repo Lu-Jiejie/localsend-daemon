@@ -67,6 +67,8 @@ type Config struct {
 	// SimulateAppFile stands in for "the app is running" while the file exists,
 	// which makes the yield/standby behaviour testable off-device.
 	SimulateAppFile string `json:"simulate_app_file"`
+	// StateFile is where the runtime snapshot for the module UI is published.
+	StateFile string `json:"state_file"`
 
 	// dirFromConfig records whether download_dir was set explicitly; otherwise
 	// the app's own destination is mirrored.
@@ -289,6 +291,7 @@ func main() {
 	noMirror := flag.Bool("no-mirror", false, "do not mirror the official app's identity/settings")
 	noYield := flag.Bool("no-yield", false, "keep listening even while the official app runs")
 	simulateApp := flag.String("simulate-app-file", "", "treat the app as running while this file exists (testing aid)")
+	stateFile := flag.String("state", "", "path to the runtime snapshot read by the module UI (default: beside config.json)")
 	flag.Parse()
 
 	cfg, err := loadConfig(*cfgPath)
@@ -322,6 +325,19 @@ func main() {
 			log.Printf("warning: cannot create download dir %s: %v", cfg.DownloadDir, err)
 		}
 	}
+	// The module UI reads this snapshot, so it can describe the daemon even when
+	// the process is not running.
+	if *stateFile != "" {
+		cfg.StateFile = *stateFile
+	}
+	if cfg.StateFile == "" {
+		cfg.StateFile = defaultStateFile(*cfgPath)
+	}
+	if dir := filepath.Dir(cfg.StateFile); dir != "" {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			log.Printf("warning: cannot create state dir %s: %v", dir, err)
+		}
+	}
 
 	app := newApp(cfg)
 	app.refresh()
@@ -331,6 +347,7 @@ func main() {
 
 	go app.announceLoop()
 	go app.runNetwork()
+	go app.runtimeLoop()
 
 	select {} // run forever; the module supervises the process
 }
@@ -414,6 +431,11 @@ func (a *App) refresh() bool {
 			dir = mirrored
 		}
 	}
+	if dir == "" {
+		// Nothing mirrored and nothing configured: land somewhere writable
+		// rather than failing every upload.
+		dir = defaultDownloadDir()
+	}
 
 	a.mu.Lock()
 	changed := a.self.Port != next.Port || a.self.Protocol != next.Protocol || a.self.Fingerprint != next.Fingerprint
@@ -438,6 +460,7 @@ func (a *App) refresh() bool {
 	if set != nil {
 		set.logSummary()
 	}
+	a.writeRuntime()
 	return changed
 }
 
@@ -476,6 +499,7 @@ func (a *App) setServing(v bool) {
 	a.mu.Lock()
 	a.serving = v
 	a.mu.Unlock()
+	a.writeRuntime()
 }
 
 func (a *App) setYielding(v bool) {
@@ -491,6 +515,7 @@ func (a *App) setYielding(v bool) {
 	} else {
 		log.Printf("official app is gone — taking the port back")
 	}
+	a.writeRuntime()
 }
 
 // appRunning reports whether the official app currently holds the device, so we

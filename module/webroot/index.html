@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<title>LocalSend Daemon</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --card: #171a21;
+    --card-2: #1e222b;
+    --line: #262b36;
+    --text: #e7eaf0;
+    --muted: #8b93a7;
+    --accent: #4f8cff;
+    --ok: #35c37d;
+    --warn: #e2a03f;
+    --bad: #e0574a;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f5f6f8; --card: #ffffff; --card-2: #f0f2f5; --line: #e2e5ea;
+      --text: #1a1d23; --muted: #626a7a;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans CJK SC", sans-serif;
+    padding: 16px 14px 28px; max-width: 620px; margin: 0 auto;
+    -webkit-text-size-adjust: 100%;
+  }
+  header { display: flex; align-items: center; gap: 10px; margin-bottom: 4px; }
+  h1 { font-size: 17px; font-weight: 600; margin: 0; letter-spacing: .2px; }
+  .sub { color: var(--muted); font-size: 12.5px; margin: 0 0 16px; }
+  .pill {
+    margin-left: auto; display: inline-flex; align-items: center; gap: 6px;
+    font-size: 12.5px; font-weight: 600; padding: 5px 10px; border-radius: 999px;
+    background: var(--card-2); border: 1px solid var(--line); color: var(--muted);
+    white-space: nowrap;
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+  .s-ok { color: var(--ok); } .s-warn { color: var(--warn); } .s-bad { color: var(--bad); }
+  .card {
+    background: var(--card); border: 1px solid var(--line); border-radius: 14px;
+    padding: 14px; margin-bottom: 12px;
+  }
+  .actions { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; margin-bottom: 12px; }
+  button {
+    font: inherit; font-weight: 600; color: var(--text); background: var(--card-2);
+    border: 1px solid var(--line); border-radius: 11px; padding: 12px 8px; cursor: pointer;
+    transition: transform .06s ease, opacity .15s ease;
+  }
+  button:active { transform: scale(.97); }
+  button.primary { background: var(--accent); border-color: transparent; color: #fff; }
+  button:disabled { opacity: .45; cursor: default; transform: none; }
+  dl { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 7px 14px; }
+  dt { color: var(--muted); font-size: 13px; white-space: nowrap; }
+  dd { margin: 0; font-size: 13.5px; text-align: right; overflow-wrap: anywhere; }
+  dd.mono { font-family: var(--mono); font-size: 12.5px; }
+  .row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+  .row h2 { font-size: 13px; font-weight: 600; color: var(--muted); margin: 0; text-transform: uppercase; letter-spacing: .6px; }
+  .link { background: none; border: 0; color: var(--accent); font-size: 13px; font-weight: 600; padding: 4px; cursor: pointer; }
+  pre {
+    margin: 0; font-family: var(--mono); font-size: 11.5px; line-height: 1.55;
+    color: var(--muted); background: var(--card-2); border-radius: 10px; padding: 10px;
+    max-height: 220px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+  }
+  .banner {
+    border-radius: 12px; padding: 12px 14px; font-size: 13px; margin-bottom: 12px;
+    background: rgba(226,160,63,.12); border: 1px solid rgba(226,160,63,.35); color: var(--text);
+  }
+  .banner code { font-family: var(--mono); font-size: 12px; background: var(--card-2); padding: 2px 5px; border-radius: 5px; }
+  .toast {
+    position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%);
+    background: var(--card-2); border: 1px solid var(--line); color: var(--text);
+    padding: 9px 14px; border-radius: 999px; font-size: 13px; opacity: 0;
+    transition: opacity .2s ease; pointer-events: none; max-width: 88vw;
+  }
+  .toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<header>
+  <h1>LocalSend Daemon</h1>
+  <span class="pill" id="pill"><span class="dot"></span><span id="pillText">…</span></span>
+</header>
+<p class="sub" id="subtitle">Module control</p>
+
+<div id="banner" class="banner" hidden></div>
+
+<div class="actions">
+  <button id="btnStart" class="primary">启动</button>
+  <button id="btnStop">停止</button>
+  <button id="btnRestart">重启</button>
+</div>
+
+<div class="card">
+  <div class="row"><h2 id="hInfo">状态</h2><button class="link" id="btnRefresh">刷新</button></div>
+  <dl id="info"></dl>
+</div>
+
+<div class="card">
+  <div class="row"><h2 id="hLog">日志</h2><button class="link" id="btnLog">查看</button></div>
+  <pre id="log">—</pre>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+(function () {
+  "use strict";
+
+  var ZH = (navigator.language || "zh").toLowerCase().indexOf("zh") === 0;
+  var T = ZH ? {
+    subtitle: "常驻接收 · 配置沿用官方 LocalSend App",
+    start: "启动", stop: "停止", restart: "重启", refresh: "刷新",
+    info: "状态", log: "日志", showLog: "查看", hideLog: "收起",
+    running: "运行中", stopped: "已停止", standby: "让位给官方 App",
+    starting: "启动中…", unknown: "未知", busy: "处理中…",
+    alias: "别名", port: "端口", protocol: "协议", model: "型号",
+    dir: "接收目录", mirror: "镜像 App 设置", yield: "让位模式",
+    pid: "进程", uptime: "运行时长", fingerprint: "指纹", updated: "更新于",
+    on: "开", off: "关", yes: "是", no: "否",
+    noBridge: "当前界面拿不到 root shell 桥，按钮无法使用。可以在模块管理器里点 Action 按钮，或在终端执行：",
+    done: "已执行", failed: "执行失败", sec: " 秒", min: " 分 "
+  } : {
+    subtitle: "Always-on receiver · configured by the official LocalSend app",
+    start: "Start", stop: "Stop", restart: "Restart", refresh: "Refresh",
+    info: "Status", log: "Log", showLog: "Show", hideLog: "Hide",
+    running: "Running", stopped: "Stopped", standby: "Standing by for the app",
+    starting: "Starting…", unknown: "Unknown", busy: "Working…",
+    alias: "Alias", port: "Port", protocol: "Protocol", model: "Model",
+    dir: "Save to", mirror: "Mirror app settings", yield: "Yield to app",
+    pid: "PID", uptime: "Uptime", fingerprint: "Fingerprint", updated: "Updated",
+    on: "on", off: "off", yes: "yes", no: "no",
+    noBridge: "This WebView has no root shell bridge, so the buttons cannot work. Use the module's Action button, or run:",
+    done: "Done", failed: "Failed", sec: "s", min: "m "
+  };
+
+  var MODDIR = (function () {
+    // webroot/index.html lives directly inside the module directory, so the
+    // module path falls out of our own URL — no hardcoded id.
+    try {
+      var m = location.pathname.match(/^(.*)\/webroot\/[^/]*$/);
+      if (m && m[1]) return m[1];
+    } catch (e) {}
+    return "/data/adb/modules/localsend_daemon";
+  })();
+  var CTL = "sh " + MODDIR + "/ctl.sh";
+
+  var $ = function (id) { return document.getElementById(id); };
+  var logVisible = false;
+  var timer = null;
+  var working = false;
+
+  function bridge() {
+    var c = [window.ksu, window.ksud, window.KernelSU, window.kernelsu];
+    for (var i = 0; i < c.length; i++) {
+      if (c[i] && typeof c[i].exec === "function") return c[i];
+    }
+    return null;
+  }
+
+  function sh(cmd) {
+    var b = bridge();
+    if (!b) return Promise.reject(new Error("no-bridge"));
+    return Promise.resolve(b.exec(cmd)).then(function (r) {
+      if (typeof r === "string") return r;
+      if (r && typeof r === "object") {
+        if (typeof r.stdout === "string") return r.stdout;
+        if (typeof r.result === "string") return r.result;
+      }
+      return String(r == null ? "" : r);
+    });
+  }
+
+  function toast(msg) {
+    var el = $("toast");
+    el.textContent = msg;
+    el.classList.add("show");
+    clearTimeout(el._t);
+    el._t = setTimeout(function () { el.classList.remove("show"); }, 1800);
+  }
+
+  function noBridge() {
+    var b = $("banner");
+    b.hidden = false;
+    b.innerHTML = T.noBridge + "<br><code>sh " + MODDIR + "/ctl.sh start</code> " +
+                  "<code>sh " + MODDIR + "/ctl.sh stop</code> " +
+                  "<code>sh " + MODDIR + "/ctl.sh status</code>";
+    ["btnStart", "btnStop", "btnRestart"].forEach(function (id) { $(id).disabled = true; });
+  }
+
+  function fmtUptime(s) {
+    s = Math.max(0, Math.floor(s || 0));
+    if (s < 60) return s + T.sec;
+    var h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+    if (h > 0) return h + ":" + (m < 10 ? "0" : "") + m + ":" + ((s % 60) < 10 ? "0" : "") + (s % 60);
+    return m + T.min + (s % 60) + T.sec;
+  }
+
+  function row(label, value, mono) {
+    var dt = document.createElement("dt");
+    dt.textContent = label;
+    var dd = document.createElement("dd");
+    dd.textContent = value == null || value === "" ? "—" : String(value);
+    if (mono) dd.className = "mono";
+    return [dt, dd];
+  }
+
+  function render(data) {
+    var rt = data.runtime || null;
+    var alive = data.daemon_pid > 0;
+    var state = data.state;
+    var label = T.unknown, cls = "";
+
+    if (state === "stopped" || (!alive && state !== "running")) {
+      label = T.stopped; cls = "s-bad";
+    } else if (!alive) {
+      label = T.starting; cls = "s-warn";
+    } else if (rt && rt.yielding) {
+      label = T.standby; cls = "s-warn";
+    } else if (rt && rt.serving) {
+      label = T.running; cls = "s-ok";
+    } else {
+      label = T.starting; cls = "s-warn";
+    }
+
+    $("pill").className = "pill " + cls;
+    $("pillText").textContent = label;
+    $("btnStart").disabled = working || alive;
+    $("btnStop").disabled = working || (!alive && state === "stopped");
+    $("btnRestart").disabled = working;
+
+    var info = $("info");
+    info.innerHTML = "";
+    var parts = [];
+    if (rt) {
+      parts = parts.concat(row(T.alias, rt.alias));
+      parts = parts.concat(row(T.port, rt.port, true));
+      parts = parts.concat(row(T.protocol, rt.protocol, true));
+      parts = parts.concat(row(T.model, rt.device_model));
+      parts = parts.concat(row(T.dir, rt.download_dir, true));
+      parts = parts.concat(row(T.mirror, rt.mirroring ? T.yes : T.no));
+      parts = parts.concat(row(T.yield, rt.yielding ? T.yes : T.no));
+    }
+    parts = parts.concat(row(T.pid, data.daemon_pid > 0 ? data.daemon_pid : "—", true));
+    if (rt) {
+      parts = parts.concat(row(T.uptime, fmtUptime(rt.uptime_seconds)));
+      parts = parts.concat(row(T.fingerprint, (rt.fingerprint || "").slice(0, 16) || "—", true));
+      parts = parts.concat(row(T.updated, (rt.updated || "").replace("T", " ").replace(/\+\d+:\d+$/, "")));
+    }
+    if (!rt) {
+      parts = parts.concat(row(T.info, ZH ? "还没有运行记录" : "no runtime snapshot yet"));
+    }
+    parts.forEach(function (n) { info.appendChild(n); });
+  }
+
+  function refresh() {
+    sh(CTL + " status --json").then(function (out) {
+      var data;
+      try { data = JSON.parse(String(out).trim()); } catch (e) { data = null; }
+      if (!data) throw new Error("bad-status");
+      render(data);
+      if (logVisible) loadLog();
+    }).catch(function (err) {
+      if (String(err && err.message) === "no-bridge") noBridge();
+    });
+  }
+
+  function loadLog() {
+    sh(CTL + " logs 60").then(function (out) {
+      $("log").textContent = String(out || "").trim() || "—";
+      $("log").scrollTop = $("log").scrollHeight;
+    }).catch(function () {});
+  }
+
+  function act(cmd, okMsg) {
+    if (working) return;
+    working = true;
+    $("pillText").textContent = T.busy;
+    sh(CTL + " " + cmd).then(function (err) {
+      toast(okMsg || T.done);
+    }).catch(function () {
+      toast(T.failed);
+    }).then(function () {
+      working = false;
+      setTimeout(refresh, 700);
+    });
+  }
+
+  $("btnStart").onclick = function () { act("start", T.done); };
+  $("btnStop").onclick = function () { act("stop", T.done); };
+  $("btnRestart").onclick = function () { act("restart", T.done); };
+  $("btnRefresh").onclick = function () { refresh(); };
+  $("btnLog").onclick = function () {
+    logVisible = !logVisible;
+    $("btnLog").textContent = logVisible ? T.hideLog : T.showLog;
+    if (logVisible) loadLog(); else $("log").textContent = "—";
+  };
+
+  $("subtitle").textContent = T.subtitle;
+  $("hInfo").textContent = T.info;
+  $("hLog").textContent = T.log;
+  $("btnStart").textContent = T.start;
+  $("btnStop").textContent = T.stop;
+  $("btnRestart").textContent = T.restart;
+  $("btnRefresh").textContent = T.refresh;
+  $("btnLog").textContent = T.showLog;
+
+  if (!bridge()) noBridge();
+  refresh();
+
+  timer = setInterval(function () {
+    if (document.hidden) return;
+    refresh();
+  }, 5000);
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) refresh();
+  });
+})();
+</script>
+</body>
+</html>

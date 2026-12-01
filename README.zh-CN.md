@@ -9,7 +9,7 @@
 ![deps](https://img.shields.io/badge/Go-zero%20dependencies-00add8?style=flat-square)
 ![tests](https://img.shields.io/badge/protocol%20tests-37%2F37-brightgreen?style=flat-square)
 
-[English](README.md) • 简体中文 • [原理](#原理) • [安装](#安装) • [验证](#验证) • [配置](#配置) • [限制](#限制) • [构建](#构建)
+[English](README.md) • 简体中文 • [原理](#原理) • [安装](#安装) • [验证](#验证) • [控制面板](#控制面板) • [配置](#配置) • [限制](#限制) • [构建](#构建)
 
 LocalSend 的安卓端有个结构性问题：**它只在 App 进程活着的时候才能被找到**。前台服务是按需起停的（只在传输期间存在），所以进程一旦被冻结、进入 Doze 或被划掉，53317 端口就没了，电脑随即看不到这台手机。**本模块补的就是这一块。** 刷进 root 管理器后，一个守护进程长期占住 53317，并整体借用官方 App 的身份 —— 电脑端始终只看到同一台设备，所有设置仍然在官方 App 里改。
 
@@ -40,13 +40,13 @@ LocalSend 的安卓端有个结构性问题：**它只在 App 进程活着的时
 
 ## 安装
 
-到 [Releases](https://github.com/Lu-Jiejie/localsend-daemon/releases/latest) 下载 **`localsend-daemon-v0.4.0.zip`**，在 KernelSU / Magisk / APatch 里"模块 → 从本地安装"刷入。用命令行也行：
+到 [Releases](https://github.com/Lu-Jiejie/localsend-daemon/releases/latest) 下载 **`localsend-daemon-v0.5.0.zip`**，在 KernelSU / Magisk / APatch 里"模块 → 从本地安装"刷入。用命令行也行：
 
 ```bash
-curl -LO https://github.com/Lu-Jiejie/localsend-daemon/releases/latest/download/localsend-daemon-v0.4.0.zip
-adb push localsend-daemon-v0.4.0.zip /sdcard/Download/
-adb shell su -c 'ksud module install /sdcard/Download/localsend-daemon-v0.4.0.zip'        # KernelSU
-adb shell su -c 'magisk --install-module /sdcard/Download/localsend-daemon-v0.4.0.zip'   # Magisk
+curl -LO https://github.com/Lu-Jiejie/localsend-daemon/releases/latest/download/localsend-daemon-v0.5.0.zip
+adb push localsend-daemon-v0.5.0.zip /sdcard/Download/
+adb shell su -c 'ksud module install /sdcard/Download/localsend-daemon-v0.5.0.zip'        # KernelSU
+adb shell su -c 'magisk --install-module /sdcard/Download/localsend-daemon-v0.5.0.zip'   # Magisk
 ```
 
 想自己编译：`pwsh -File build.ps1` 会把同样的 zip 生成到 `dist/`（见[构建](#构建)）。
@@ -73,6 +73,27 @@ serving on :53317 (https) as "…"
 ```
 
 打开官方 App，应当看到 `official app is running — standing by until it exits`；划掉它，日志回到 `taking the port back` 与 `serving on :…`。
+
+## 控制面板
+
+刷入后有两个开关，背后是同一套逻辑：
+
+- **控制面板**（KernelSU 模块页的 WebUI 入口）：状态徽章（运行中 / 已停止 / 让位给官方 App）、别名、端口、型号、接收目录、PID、运行时长、最近日志，外加 **启动 / 停止 / 重启** 三个按钮。
+- **Action 按钮**（KernelSU / Magisk / APatch 都有）：点一次在"启动"和"停止"之间切换，结果直接打印在管理器里。
+
+底层是同一个 `ctl.sh`，终端里一样能用：
+
+```bash
+su -c 'sh /data/adb/modules/localsend_daemon/ctl.sh status'
+su -c 'sh /data/adb/modules/localsend_daemon/ctl.sh stop'
+su -c 'sh /data/adb/modules/localsend_daemon/ctl.sh start'
+su -c 'sh /data/adb/modules/localsend_daemon/ctl.sh logs 60'
+```
+
+> [!NOTE]
+> "停止"是运行时状态，不是持久设置：重启手机后模块照常自启（否则误停一次就永久失效，又回到原本要修的问题上）。要永久关掉就在管理器里禁用模块。停止期间官方 App 完全不受影响，只是电脑端看不到这台手机——这正是"停止"该有的语义。
+
+守护进程把运行快照写进 `/data/adb/localsend-daemon/runtime.json`，所以面板在**停止状态下**也能显示上一次的身份、端口与接收目录。
 
 ## 配置
 
@@ -115,7 +136,7 @@ serving on :53317 (https) as "…"
 ## 构建
 
 ```powershell
-pwsh -File build.ps1            # 交叉编译 linux/arm64+arm+amd64，打包 dist/localsend-daemon-v0.4.0.zip
+pwsh -File build.ps1            # 交叉编译 linux/arm64+arm+amd64，打包 dist/localsend-daemon-v0.5.0.zip
 pwsh -File build.ps1 -Test      # 附带跑协议冒烟测试（37 项）
 ```
 
@@ -127,7 +148,15 @@ pwsh -File build.ps1 -Test      # 附带跑协议冒烟测试（37 项）
 main.go            配置、启动、组播公告与应答、让位
 server.go          v2.2 接收端点（register/info/prepare-upload/upload/cancel）
 mirror.go          读 App 的 FlutterSharedPreferences，复刻身份、TLS 证书与放行规则
-module/            模块骨架（module.prop / service.sh 启动与守护 / uninstall.sh 清理）
+state.go           把运行快照写进 runtime.json，供控制面板在停止状态下显示
+module/            模块骨架
+  module.prop      模块元信息（id / 版本 / 描述）
+  service.sh       开机入口，只调用 ctl.sh start
+  ctl.sh           启动 / 停止 / 重启 / 状态 / 日志
+  supervisor.sh    看门狗循环（尊重"已停止"状态）
+  action.sh        管理器 Action 按钮：一键切换
+  webroot/         控制面板（index.html，单文件、无外部依赖）
+  uninstall.sh     停止并清理 /data/adb/localsend-daemon
 test_smoke.py      协议冒烟测试（37 项：状态码、路径穿越、重名、大小校验、镜像、让位、型号）
 mirror_test.go     Go 单测（接收目录映射、放行策略）
 model_test.go      Go 单测（型号与 App 一致：品牌、首字母大写）

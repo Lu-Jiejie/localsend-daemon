@@ -66,16 +66,21 @@ Remove-Item Env:\GOOS, Env:\GOARCH -ErrorAction SilentlyContinue
 
 # --- assemble the module -----------------------------------------------------
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'module/module.prop') -Destination $modDir
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'module/service.sh') -Destination $modDir
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'module/uninstall.sh') -Destination $modDir
+Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'module') -Filter *.sh | ForEach-Object {
+    Copy-Item -LiteralPath $_.FullName -Destination $modDir
+}
+# WebUI is optional for Magisk but required for the KernelSU control panel.
+$webroot = Join-Path $PSScriptRoot 'module/webroot'
+if (Test-Path -LiteralPath $webroot) {
+    Copy-Item -LiteralPath $webroot -Destination $modDir -Recurse -Force
+}
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README.md') -Destination (Join-Path $modDir 'README.md') -ErrorAction SilentlyContinue
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README.zh-CN.md') -Destination (Join-Path $modDir 'README.zh-CN.md') -ErrorAction SilentlyContinue
 
-# Shell scripts must keep LF line endings and be executable.
-foreach ($script in 'service.sh', 'uninstall.sh') {
-    $p = Join-Path $modDir $script
-    $text = [System.IO.File]::ReadAllText($p) -replace "`r`n", "`n"
-    [System.IO.File]::WriteAllText($p, $text, (New-Object System.Text.UTF8Encoding($false)))
+# Shell scripts must keep LF line endings.
+Get-ChildItem -LiteralPath $modDir -Filter *.sh | ForEach-Object {
+    $text = [System.IO.File]::ReadAllText($_.FullName) -replace "`r`n", "`n"
+    [System.IO.File]::WriteAllText($_.FullName, $text, (New-Object System.Text.UTF8Encoding($false)))
 }
 
 Get-ChildItem -LiteralPath $binDir | ForEach-Object {

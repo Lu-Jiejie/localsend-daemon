@@ -9,7 +9,7 @@
 ![deps](https://img.shields.io/badge/Go-zero%20dependencies-00add8?style=flat-square)
 ![tests](https://img.shields.io/badge/protocol%20tests-37%2F37-brightgreen?style=flat-square)
 
-English • [简体中文](README.zh-CN.md) • [How it works](#how-it-works) • [Install](#install) • [Verify](#verify) • [Configuration](#configuration) • [Limitations](#limitations) • [Build](#build)
+English • [简体中文](README.zh-CN.md) • [How it works](#how-it-works) • [Install](#install) • [Verify](#verify) • [Control panel](#control-panel) • [Configuration](#configuration) • [Limitations](#limitations) • [Build](#build)
 
 LocalSend on Android can only be found while its app process is alive. The foreground service is demand-driven — it exists only while a transfer runs — so the moment the process is frozen, pushed into Doze or swiped away, port 53317 is gone and the PC stops seeing the phone. **This module fills that gap.** Flash it into your root manager and a daemon holds 53317 permanently, borrowing the app's identity wholesale: the PC still sees one and the same device, and every setting is still edited in the official app.
 
@@ -40,13 +40,13 @@ Scope is the receive side of LocalSend protocol v2.2 only — `announce`, `/regi
 
 ## Install
 
-Grab **`localsend-daemon-v0.4.0.zip`** from [Releases](https://github.com/Lu-Jiejie/localsend-daemon/releases/latest) and flash it in KernelSU / Magisk / APatch (*Modules → Install from storage*). From a shell:
+Grab **`localsend-daemon-v0.5.0.zip`** from [Releases](https://github.com/Lu-Jiejie/localsend-daemon/releases/latest) and flash it in KernelSU / Magisk / APatch (*Modules → Install from storage*). From a shell:
 
 ```bash
-curl -LO https://github.com/Lu-Jiejie/localsend-daemon/releases/latest/download/localsend-daemon-v0.4.0.zip
-adb push localsend-daemon-v0.4.0.zip /sdcard/Download/
-adb shell su -c 'ksud module install /sdcard/Download/localsend-daemon-v0.4.0.zip'        # KernelSU
-adb shell su -c 'magisk --install-module /sdcard/Download/localsend-daemon-v0.4.0.zip'   # Magisk
+curl -LO https://github.com/Lu-Jiejie/localsend-daemon/releases/latest/download/localsend-daemon-v0.5.0.zip
+adb push localsend-daemon-v0.5.0.zip /sdcard/Download/
+adb shell su -c 'ksud module install /sdcard/Download/localsend-daemon-v0.5.0.zip'        # KernelSU
+adb shell su -c 'magisk --install-module /sdcard/Download/localsend-daemon-v0.5.0.zip'   # Magisk
 ```
 
 Building from source instead: `pwsh -File build.ps1` writes the same zip into `dist/` (see [Build](#build)).
@@ -73,6 +73,27 @@ serving on :53317 (https) as "…"
 ```
 
 Open the app and you should see `official app is running — standing by until it exits`; swipe it away and the log returns to `taking the port back` and `serving on :…`.
+
+## Control panel
+
+Two switches after flashing, both backed by the same logic:
+
+- **Control panel** (the WebUI entry on the KernelSU module page): a status pill (running / stopped / standing by for the app), alias, port, model, destination, PID, uptime and recent log lines, plus **Start / Stop / Restart**.
+- **Action button** (KernelSU, Magisk and APatch all have it): one tap toggles between running and stopped, and prints the resulting status in the manager.
+
+It is the same `ctl.sh` underneath, so a shell works too:
+
+```bash
+su -c 'sh /data/adb/modules/localsend_daemon/ctl.sh status'
+su -c 'sh /data/adb/modules/localsend_daemon/ctl.sh stop'
+su -c 'sh /data/adb/modules/localsend_daemon/ctl.sh start'
+su -c 'sh /data/adb/modules/localsend_daemon/ctl.sh logs 60'
+```
+
+> [!NOTE]
+> "Stopped" is a runtime state, not a setting: the module starts again after a reboot (otherwise one accidental stop would disable it for good — the very problem this module exists to fix). To turn it off permanently, disable the module in the manager. While stopped the official app is unaffected; the phone is simply not discoverable from the PC, which is what "stopped" should mean.
+
+The daemon publishes a runtime snapshot to `/data/adb/localsend-daemon/runtime.json`, so the panel still shows the last known identity, port and destination while the service is stopped.
 
 ## Configuration
 
@@ -115,7 +136,7 @@ After editing, run `su -c 'pkill -f localsend-daemon'` — the supervisor restar
 ## Build
 
 ```powershell
-pwsh -File build.ps1            # cross-compile linux/arm64+arm+amd64, pack dist/localsend-daemon-v0.4.0.zip
+pwsh -File build.ps1            # cross-compile linux/arm64+arm+amd64, pack dist/localsend-daemon-v0.5.0.zip
 pwsh -File build.ps1 -Test      # also run the protocol smoke test (37 checks)
 ```
 
@@ -127,7 +148,15 @@ The artifact is a flashable module zip: all three static binaries are bundled an
 main.go            config, startup, multicast announce/answer, yielding
 server.go          v2.2 receive endpoints (register/info/prepare-upload/upload/cancel)
 mirror.go          reads the app's FlutterSharedPreferences, replays identity, TLS cert and accept rules
-module/            module skeleton (module.prop / service.sh boot + supervisor / uninstall.sh cleanup)
+state.go           publishes the runtime snapshot (runtime.json) that the control panel reads
+module/            module skeleton
+  module.prop      module metadata (id / version / description)
+  service.sh       boot entry point, just calls ctl.sh start
+  ctl.sh           start / stop / restart / status / logs
+  supervisor.sh    restart loop (respects the "stopped" state)
+  action.sh        manager Action button: one-tap toggle
+  webroot/         control panel (single-file index.html, no external assets)
+  uninstall.sh     stops everything and cleans /data/adb/localsend-daemon
 test_smoke.py      protocol smoke test (37 checks: status codes, traversal, duplicates, size, mirroring, yielding, model)
 mirror_test.go     Go unit tests (destination mapping, accept policy)
 model_test.go      Go unit test (model matches the app: brand, Pascal-cased)
