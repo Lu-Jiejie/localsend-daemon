@@ -3,4 +3,4 @@ name=LocalSend Daemon (常驻接收)
 version=v0.4.0
 versionCode=5
 author=localsend-daemon
-description=Always-on LocalSend receiver: keeps an Android device discoverable 24/7 without opening the official app. Runs as a root daemon outside the app lifecycle and mirrors the app's identity and settings (alias, fingerprint, port, certificate, PIN, quick-save, favorites), stepping aside whenever the app is open — so it never shows up as a second device. | 常驻接收，配置全部沿用官方 App。
+description=Adds the piece LocalSend for Android is missing: an always-on receive side. This module runs a root daemon outside the app lifecycle, so the phone stays discoverable 24/7, and mirrors the official app's identity and settings (alias, fingerprint, port, certificate, PIN, quick-save, favorites), stepping aside whenever the app is open — the PC never sees a second device. | 补足 LocalSend 安卓端的后台常驻：刷入模块即可 7×24 被电脑发现，配置全部沿用官方 App。

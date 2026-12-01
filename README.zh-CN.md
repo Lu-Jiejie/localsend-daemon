@@ -1,6 +1,6 @@
 # localsend-daemon
 
-*给已 root 的安卓设备用的、非官方的 LocalSend 常驻接收端*
+*一个刷入即用的 Magisk / KernelSU / APatch 模块，给 LocalSend 的安卓端补上它缺的那一块：后台常驻、随时可被发现的接收端。*
 
 ![release](https://img.shields.io/github/v/release/Lu-Jiejie/localsend-daemon?style=flat-square)
 ![platform](https://img.shields.io/badge/platform-Android%208%2B%20(root)-3ddc84?style=flat-square)
@@ -11,7 +11,9 @@
 
 [English](README.md) • 简体中文 • [原理](#原理) • [安装](#安装) • [验证](#验证) • [配置](#配置) • [限制](#限制) • [构建](#构建)
 
-LocalSend 的安卓端只在**传输进行中**持有前台服务。一旦进程被冻结、进入 Doze 或被你划掉，53317 端口就没了，电脑随即看不到这台手机。本模块用 root 守护进程长期占住这个端口，并**整体继承官方 App 的身份**——电脑端始终只看到同一台设备，所有设置仍然在 App 里改。
+LocalSend 的安卓端有个结构性问题：**它只在 App 进程活着的时候才能被找到**。前台服务是按需起停的（只在传输期间存在），所以进程一旦被冻结、进入 Doze 或被划掉，53317 端口就没了，电脑随即看不到这台手机。**本模块补的就是这一块。** 刷进 root 管理器后，一个守护进程长期占住 53317，并整体借用官方 App 的身份 —— 电脑端始终只看到同一台设备，所有设置仍然在官方 App 里改。
+
+它不是 LocalSend 的 fork，也不是另一个传输 App：发送、界面、配置都还是官方 App 的，它只是把官方 App 底下缺的那个"常驻接收端"补齐。
 
 ## 原理
 

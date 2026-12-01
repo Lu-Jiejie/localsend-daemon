@@ -1,6 +1,6 @@
 # localsend-daemon
 
-*Unofficial always-on LocalSend receiver for rooted Android*
+*A Magisk / KernelSU / APatch module that adds the one thing LocalSend's Android app is missing: a receive side that stays visible in the background.*
 
 ![release](https://img.shields.io/github/v/release/Lu-Jiejie/localsend-daemon?style=flat-square)
 ![platform](https://img.shields.io/badge/platform-Android%208%2B%20(root)-3ddc84?style=flat-square)
@@ -11,7 +11,9 @@
 
 English • [简体中文](README.zh-CN.md) • [How it works](#how-it-works) • [Install](#install) • [Verify](#verify) • [Configuration](#configuration) • [Limitations](#limitations) • [Build](#build)
 
-LocalSend's Android app only holds a foreground service while a transfer is running. Once the process is frozen, pushed into Doze or swiped away, port 53317 is gone and your PC stops seeing the phone. This module keeps a root daemon on that port instead, and borrows the app's identity wholesale — the PC always sees one and the same device, and every setting is still edited in the official app.
+LocalSend on Android can only be found while its app process is alive. The foreground service is demand-driven — it exists only while a transfer runs — so the moment the process is frozen, pushed into Doze or swiped away, port 53317 is gone and the PC stops seeing the phone. **This module fills that gap.** Flash it into your root manager and a daemon holds 53317 permanently, borrowing the app's identity wholesale: the PC still sees one and the same device, and every setting is still edited in the official app.
+
+It is not a LocalSend fork and not another file-transfer app — sending, the UI and all settings stay with the official app; what this adds is the always-on receive side underneath it.
 
 ## How it works
 
