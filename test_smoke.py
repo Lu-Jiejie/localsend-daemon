@@ -60,6 +60,8 @@ def request(method, port, path, body=None, ctype="application/json"):
             return resp.status, raw
     except urllib.error.HTTPError as e:
         return e.code, e.read()
+    except (urllib.error.URLError, ConnectionResetError, OSError) as e:
+        return 0, str(e).encode()
 
 
 def json_of(raw):
@@ -75,6 +77,115 @@ results = []
 def check(name, ok, detail=""):
     results.append((name, ok, detail))
     print(("PASS  " if ok else "FAIL  ") + name + (f"  [{detail}]" if detail and not ok else ""))
+
+
+MIRROR_PREFS = """<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
+<map>
+    <string name="flutter.ls_alias">手机</string>
+    <string name="flutter.ls_device_model">Pixel Test</string>
+    <string name="flutter.ls_device_type">mobile</string>
+    <long name="flutter.ls_port" value="{port}" />
+    <boolean name="flutter.ls_https" value="false" />
+    <string name="flutter.ls_quick_save">paired</string>
+    <string name="flutter.ls_receive_pin">4321</string>
+    <string name="flutter.ls_security_context">{{"privateKey":"","publicKey":"","certificate":"","certificateHash":"{fp}"}}</string>
+    <set name="flutter.ls_favorites">
+        <string>{{"id":"fav-1","fingerprint":"{fav}","ip":"192.168.0.5","port":53317,"alias":"PC","customAlias":false}}</string>
+    </set>
+    <set name="flutter.ls_network_blacklist">
+        <string>10.9.9.9</string>
+        <string>172.16.0.0/24</string>
+    </set>
+</map>
+"""
+
+
+def mirror_checks(exe, workdir):
+    """The daemon must adopt the app's identity and accept rules."""
+    port = free_port()
+    fp = "0123456789ABCDEF0123456789ABCDEF"
+    fav = "AAAABBBBCCCCDDDDEEEEFFFF00001111"
+    prefs = os.path.join(workdir, "FlutterSharedPreferences.xml")
+    with open(prefs, "w", encoding="utf-8") as f:
+        f.write(MIRROR_PREFS.format(port=port, fp=fp, fav=fav))
+
+    cfg = os.path.join(workdir, "config_mirror.json")
+    with open(cfg, "w", encoding="utf-8") as f:
+        json.dump({"download_dir": os.path.join(workdir, "dl3")}, f)
+
+    log = open(os.path.join(workdir, "daemon_mirror.log"), "w", encoding="utf-8")
+    proc = subprocess.Popen(
+        [exe, "-config", cfg, "-app-prefs", prefs, "-no-multicast-listen"],
+        stdout=log, stderr=subprocess.STDOUT,
+    )
+    try:
+        if not wait_port(port):
+            check("mirror daemon listens on the app's port", False, str(port))
+            return
+        check("mirror daemon listens on the app's port", True)
+
+        status, raw = request("GET", port, "/api/localsend/v2/info")
+        info = json_of(raw) or {}
+        check("mirror: alias comes from the app", info.get("alias") == "手机", str(info))
+        check("mirror: fingerprint = app certificateHash", info.get("fingerprint") == fp, str(info.get("fingerprint")))
+        check("mirror: deviceModel comes from the app", info.get("deviceModel") == "Pixel Test", str(info))
+
+        files = {"1": {"id": "1", "fileName": "x.txt", "size": 2, "fileType": "text/plain"}}
+        sender = {"alias": "PC", "version": "2.2", "deviceType": "desktop", "fingerprint": fav, "port": 53317, "protocol": "http"}
+
+        status, _ = request("POST", port, "/api/localsend/v2/prepare-upload", {"info": sender, "files": files})
+        check("mirror: app's receive PIN is enforced -> 401", status == 401, str(status))
+
+        stranger = dict(sender, fingerprint="DEADBEEF" * 8)
+        status, _ = request("POST", port, f"/api/localsend/v2/prepare-upload?pin=4321", {"info": stranger, "files": files})
+        check("mirror: quick_save=paired rejects a non-favorite -> 403", status == 403, str(status))
+
+        blocked = dict(sender, fingerprint=fav)
+        status, raw = request("POST", port, f"/api/localsend/v2/prepare-upload?pin=4321", {"info": blocked, "files": files})
+        check("mirror: quick_save=paired accepts a favorite -> 200", status == 200, f"{status} {raw[:120]}")
+    finally:
+        proc.terminate()
+        log.close()
+
+
+def yield_checks(exe, workdir):
+    """While the app runs the daemon must release the port, and take it back."""
+    port = free_port()
+    marker = os.path.join(workdir, "app-running.marker")
+    cfg = os.path.join(workdir, "config_yield.json")
+    with open(cfg, "w", encoding="utf-8") as f:
+        json.dump({"alias": "YieldTest", "download_dir": os.path.join(workdir, "dl4")}, f)
+
+    log = open(os.path.join(workdir, "daemon_yield.log"), "w", encoding="utf-8")
+    proc = subprocess.Popen(
+        [exe, "-config", cfg, "-port", str(port), "-no-multicast-listen", "-simulate-app-file", marker],
+        stdout=log, stderr=subprocess.STDOUT,
+    )
+
+    def listening():
+        with socket.socket() as s:
+            s.settimeout(0.3)
+            return s.connect_ex(("127.0.0.1", port)) == 0
+
+    def wait_state(want, timeout=8.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if listening() == want:
+                return True
+            time.sleep(0.2)
+        return False
+
+    try:
+        check("yield: serves when the app is not running", wait_state(True))
+
+        open(marker, "w").close()
+        check("yield: releases the port while the app runs", wait_state(False))
+
+        os.remove(marker)
+        check("yield: takes the port back when the app exits", wait_state(True))
+    finally:
+        proc.terminate()
+        log.close()
 
 
 def main():
@@ -205,6 +316,12 @@ def main():
         check("pin daemon accepts with pin -> 200", status == 200, str(status))
         status, _ = request("POST", PIN_PORT, "/api/localsend/v2/prepare-upload?pin=wrong", {"info": peer, "files": files})
         check("pin daemon rejects wrong pin -> 401", status == 401, str(status))
+
+        # --- mirror mode --------------------------------------------------------
+        mirror_checks(exe, workdir)
+
+        # --- yield / standby ----------------------------------------------------
+        yield_checks(exe, workdir)
     finally:
         for p in (proc, pin_proc):
             p.terminate()

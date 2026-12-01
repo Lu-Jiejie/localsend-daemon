@@ -2,7 +2,9 @@
 
 让**安卓设备 7×24 可被 LocalSend 发现并接收文件**的最小守护进程（Magisk / KernelSU / APatch 模块）。
 
-不需要打开官方 App —— 电脑端 LocalSend 只要还在跑，打开「发送」页就能看到这台手机，直接选文件发过去，文件落到手机存储里。
+电脑端 LocalSend 只要在跑，打开「发送」页就能看到这台手机，直接选文件发过去 —— 不需要先在手机上打开官方 App。
+
+而且它**不是**列表里的"第二台设备"：默认镜像官方 App 的身份与设置，电脑端看到的始终是同一台手机；要改别名、端口、PIN、谁能发给你，全部在**官方 App 里改**。
 
 ## 为什么这样就"关不掉"了
 
@@ -10,9 +12,42 @@
 
 本模块跑的是 `init` 名下的**孤儿进程**（root，uid 0），不在 Android 的应用进程表里，冻结器、Doze、划掉后台都碰不到它；模块的 `service.sh` 还带一个看门狗循环，进程挂了 5 秒后自动重启。
 
+## 镜像模式（默认开启）
+
+电脑端识别设备的主键是**指纹**（`certificateHash`），只要指纹相同就是同一条设备记录。于是本模块直接读官方 App 的配置：
+
+```
+/data/data/org.localsend.localsend_app/shared_prefs/FlutterSharedPreferences.xml
+```
+
+并从里面继承：
+
+| 继承项 | 说明 |
+| --- | --- |
+| `alias` | 电脑端显示的名字 |
+| 指纹 | App 的 `securityContext.certificateHash`，与 App 完全一致 |
+| 端口 / 协议 | App 的端口与 https 开关；https 时**直接用 App 自己的证书**做 TLS 服务端，指纹自然一致 |
+| 接收 PIN | App 里设了 PIN 才放行 |
+| 快传模式 | `off` / `on` / `paired`（只对收藏设备自动接收） |
+| 收藏设备 | `paired` 模式下的白名单 |
+| 网络黑/白名单 | 不匹配黑名单、且满足白名单才放行 |
+| 设备型号/类型 | 电脑端图标与描述所用 |
+
+于是：
+
+- **不会出现两台设备** —— 同一个指纹，电脑端就一条记录（连收藏、别名、历史记录都复用）；
+- **配置只在 App 里改** —— 模块没有自己的设置界面，也不需要；
+- **切换无缝** —— App 和守护进程用的是同一身份、同一端口、同一张证书。
+
+## 让位（默认开启）
+
+官方 App 一打开，它自己要绑 53317。守护进程每 300ms 扫一次 `/proc`，发现 App 进程起来就立刻交还端口、停止公告；你把 App 划掉后，它再接管。
+
+期间电脑端**同一台设备一直在**（身份没变），只是接手的是 App 而不是守护进程 —— 这时接收就按 App 的规则、走 App 的通知和确认框。
+
 ## 它实现了什么
 
-只实现"当接收端"所需的部分（LocalSend 协议 v2.2，全部为明文 HTTP）：
+只实现"当接收端"所需的部分（LocalSend 协议 v2.2）：
 
 | 端点 | 用途 |
 | --- | --- |
@@ -28,8 +63,8 @@
 ## 构建
 
 ```powershell
-pwsh -File build.ps1            # 生成 dist/localsend-recv-v0.1.0.zip
-pwsh -File build.ps1 -Test      # 顺带在电脑上跑一遍协议冒烟测试（24 项）
+pwsh -File build.ps1            # 生成 dist/localsend-recv-v0.2.0.zip
+pwsh -File build.ps1 -Test      # 顺带在电脑上跑一遍协议冒烟测试（34 项）
 ```
 
 产物是可直接刷入的模块 zip（arm64 / arm / amd64 三个二进制都打进去了，开机按 ABI 自动选）。
@@ -37,11 +72,9 @@ pwsh -File build.ps1 -Test      # 顺带在电脑上跑一遍协议冒烟测试�
 ## 安装
 
 ```bash
-# 手机已 root，KernelSU / Magisk 都行
-adb push dist/localsend-recv-v0.1.0.zip /sdcard/Download/
-# 然后在 KernelSU/Magisk 管理器里「从本地安装」这个 zip，或者：
-adb shell su -c 'ksud module install /sdcard/Download/localsend-recv-v0.1.0.zip'   # KernelSU
-adb shell su -c 'magisk --install-module /sdcard/Download/localsend-recv-v0.1.0.zip'  # Magisk
+adb push dist/localsend-recv-v0.2.0.zip /sdcard/Download/
+adb shell su -c 'ksud module install /sdcard/Download/localsend-recv-v0.2.0.zip'          # KernelSU
+adb shell su -c 'magisk --install-module /sdcard/Download/localsend-recv-v0.2.0.zip'     # Magisk
 ```
 
 重启手机（或手动 `su -c 'sh /data/adb/modules/localsend_recv/service.sh'` 立即启动）。
@@ -52,22 +85,27 @@ adb shell su -c 'magisk --install-module /sdcard/Download/localsend-recv-v0.1.0.
 # 1. 进程在不在
 adb shell su -c 'pgrep -af localsend-recv'
 
-# 2. 端口有没有监听
-adb shell su -c 'ss -lnpt | grep 53317'
+# 2. 端口有没有监听（端口值取自 App，默认 53317）
+adb shell su -c 'ss -lnpt | grep -E "5331[0-9]"'
 
-# 3. 守护进程自己怎么说的
+# 3. 守护进程自己怎么说的（能看到它镜像到了什么、有没有被让位）
 adb shell su -c 'cat /data/local/tmp/localsend-recv.log'
 
 # 4. 浏览器（手机上看）：http://127.0.0.1:53317/
 ```
 
-然后在电脑上打开 LocalSend → 发送 → 设备列表里应该出现别名 **常驻接收**（可改），选文件发过去即可。
+日志里启动时应出现：
 
-发一个文件试一下，日志里会出现 `session ...: 1 file(s)` / `saved "xxx" -> ...`。
+```
+mirroring app settings from /data/data/org.localsend.localsend_app/shared_prefs/FlutterSharedPreferences.xml: alias="…" fingerprint=… port=53317 tls=true pin=false quickSave=paired favorites=1 …
+serving on :53317 (https) as "…"
+```
+
+打开官方 App 时出现 `official app is running — standing by until it exits`，划掉 App 后回到 `official app is gone — taking the port back` 与 `serving on :…`。
 
 ## 配置
 
-首次启动会生成 `/data/adb/localsend-recv/config.json`：
+正常情况下**不需要碰它** —— 身份与放行规则都来自 App。只有接收目录这类 App 里没有对应项的东西才写在这里：`/data/adb/localsend-recv/config.json`
 
 ```json
 {
@@ -78,52 +116,48 @@ adb shell su -c 'cat /data/local/tmp/localsend-recv.log'
     "fingerprint": "",
     "device_model": "Pixel 8",
     "device_type": "mobile",
-    "announce_seconds": 10
+    "announce_seconds": 10,
+    "mirror_app": true,
+    "yield_to_app": true
 }
 ```
 
 | 字段 | 说明 |
 | --- | --- |
-| `alias` | 电脑端列表里显示的名字 |
-| `port` | 监听端口，默认 53317（LocalSend 默认端口） |
-| `download_dir` | 接收目录。默认走 `/data/media/0/...` 以绕开 FUSE 层权限问题 |
-| `pin` | 非空则要求发送方输入 PIN（**建议设**，否则同一局域网任何人都能往你手机塞文件） |
-| `fingerprint` | 设备指纹，首次运行随机生成后固定，别改（改了电脑端会多出一台设备） |
-| `device_model` / `device_type` | 设备信息，`device_type` 取 `mobile` / `desktop` / `web` / `headless` / `server` |
-| `announce_seconds` | 组播公告间隔（秒）。默认 10 |
+| `mirror_app` | 默认 `true`。关闭后不再读 App 配置，改用自己的 `alias`/`port`/`fingerprint`/`pin`（电脑端会是另一台设备） |
+| `yield_to_app` | 默认 `true`。关闭后 App 打开时也不交还端口（App 会绑不上端口） |
+| `download_dir` | 接收目录。默认 `/data/media/0/Download/LocalSend`，走 `/data/media/0` 以绕开 FUSE 层权限问题 |
+| `pin` / `alias` / `port` / `fingerprint` / `device_model` / `device_type` | 仅在 `mirror_app=false` 时生效 |
+| `announce_seconds` | 组播公告间隔（秒），默认 10 |
+| `app_package` / `app_prefs` | 需要时改读别的包 / 别的路径 |
+| `https` / `no_multicast_listen` | 无镜像时的协议与"只听不发"开关 |
 
 改完重启模块或 `su -c 'pkill -f localsend-recv'`（看门狗会自动拉起新的）。
 
-## 和官方 App 共存（重要）
-
-本模块占用 **53317**，官方 App 默认也用 53317 —— 两个进程不能同时占同一个端口。推荐做法：
-
-1. 本模块用 53317（常驻身份，别名可设成 `手机·常驻`）；
-2. 官方 App 把端口改成 **53318**（设置 → 网络 → 端口，需要先打开"高级选项"），这样你想用官方 App 的界面发送时照样能用。
-
-电脑端设备列表里就会出现同一台手机的两条记录，按别名区分即可。
-
 ## 已知限制
 
-- **明文 HTTP，无 TLS**：本机没有客户端证书，故不响应只支持 HTTPS 的对端。局域网内可接受；跨不可信网络请勿使用。
+- **不做发送**：本模块只接收。发送用官方 App（同一身份，随时可用）。
 - **无进度通知**：接收过程只在日志里体现，手机上不会弹通知。
 - **单活跃会话**：同一时刻只接收一台设备的发送（与官方行为一致）。
-- **组播接收可能被 Wi-Fi 驱动过滤**（熄屏时尤甚）：此时守护进程退化成"只发公告"，不影响被发现——电脑端听到公告后会主动回连本机（已实测）。
-- **不做发送**：本模块只接收。发送请用官方 App（建议配上面的端口方案）。
+- **`quick_save=off` 时无法弹窗确认**：官方 App 在 `off` 模式会问你 "接受吗"，守护进程没有界面 —— 这种情况下没设 PIN 就直接拒绝（日志会写明原因）。要收文件就把 App 改成 `on`（总是接收），或设 PIN。
+- **接收目录不镜像 App**：落盘位置由 `download_dir` 决定，不是 App 里选的目录。
+- **组播接收可能被 Wi-Fi 驱动过滤**（熄屏时尤甚）：此时守护进程退化成"只发公告"，不影响被发现 —— 电脑端听到公告后会主动回连本机（已实测）。
 
 ## 卸载
 
-在 KernelSU / Magisk 管理器里移除模块即可，`uninstall.sh` 会先停看门狗、再停守护进程，并清理 `/data/adb/localsend-recv` 与日志。**已经接收到的文件不会被删。**
+在 KernelSU / Magisk 管理器里移除模块即可，`uninstall.sh` 会先停看门狗、再停守护进程，并清理 `/data/adb/localsend-recv` 与日志。**已经接收到的文件不会被删**，官方 App 也不受影响。
 
 ## 目录
 
 ```
-main.go            配置、进程启动、组播公告与应答
+main.go            配置、进程启动、组播公告与应答、让位逻辑
 server.go          v2.2 接收端 HTTP 处理（注册/信息/prepare-upload/upload/cancel）
+mirror.go          读取官方 App 的 FlutterSharedPreferences，复刻身份、TLS 证书与放行规则
 module/            Magisk/KernelSU 模块骨架
   module.prop      模块元信息
   service.sh       开机脚本：按 ABI 选二进制、首启生成 config、看门狗循环
   uninstall.sh     卸载清理
-test_smoke.py      协议冒烟测试（24 项，含错误码/路径穿越/重名/PIN/size 校验）
+test_smoke.py      协议冒烟测试（34 项：错误码/路径穿越/重名/size 校验/镜像/让位）
+tls_check.py       用真实 settings.json 校验 TLS 证书与 App 指纹一致
 build.ps1          交叉编译 + 打包模块 zip
 ```

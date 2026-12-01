@@ -94,25 +94,27 @@ func (a *App) handleRegister(w http.ResponseWriter, r *http.Request) {
 	if info.Alias != "" {
 		log.Printf("register from %q (%s)", info.Alias, remoteIP(r))
 	}
+	self, _ := a.snapshot()
 	writeJSON(w, http.StatusOK, RegisterResponse{
-		Alias:       a.self.Alias,
-		Version:     a.self.Version,
-		DeviceModel: a.self.DeviceModel,
-		DeviceType:  a.self.DeviceType,
-		Fingerprint: a.self.Fingerprint,
-		Download:    a.self.Download,
+		Alias:       self.Alias,
+		Version:     self.Version,
+		DeviceModel: self.DeviceModel,
+		DeviceType:  self.DeviceType,
+		Fingerprint: self.Fingerprint,
+		Download:    self.Download,
 	})
 }
 
 // handleInfo answers GET /api/localsend/v2/info.
 func (a *App) handleInfo(w http.ResponseWriter, r *http.Request) {
+	self, _ := a.snapshot()
 	writeJSON(w, http.StatusOK, RegisterResponse{
-		Alias:       a.self.Alias,
-		Version:     a.self.Version,
-		DeviceModel: a.self.DeviceModel,
-		DeviceType:  a.self.DeviceType,
-		Fingerprint: a.self.Fingerprint,
-		Download:    a.self.Download,
+		Alias:       self.Alias,
+		Version:     self.Version,
+		DeviceModel: self.DeviceModel,
+		DeviceType:  self.DeviceType,
+		Fingerprint: self.Fingerprint,
+		Download:    self.Download,
 	})
 }
 
@@ -123,13 +125,6 @@ func (a *App) handlePrepareUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	query := r.URL.Query()
-	if a.cfg.Pin != "" {
-		if query.Get("pin") != a.cfg.Pin {
-			log.Printf("prepare-upload from %s rejected: wrong or missing PIN", remoteIP(r))
-			writeError(w, http.StatusUnauthorized, "PIN required or invalid")
-			return
-		}
-	}
 
 	var req PrepareUploadRequest
 	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<20)).Decode(&req); err != nil {
@@ -138,6 +133,14 @@ func (a *App) handlePrepareUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(req.Files) == 0 {
 		writeError(w, http.StatusBadRequest, "No files provided")
+		return
+	}
+
+	// Apply the rules configured in the official app (black/whitelist, receive
+	// PIN, quick-save mode with favorites).
+	if status, reason := a.policy().check(remoteIP(r), req.Info.Fingerprint, query.Get("pin")); status != 0 {
+		log.Printf("prepare-upload from %q (%s) rejected (%d): %s", req.Info.Alias, remoteIP(r), status, reason)
+		writeError(w, status, reason)
 		return
 	}
 

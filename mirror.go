@@ -1,0 +1,336 @@
+package main
+
+// Mirror mode: inherit the official LocalSend app's identity and settings so the
+// daemon is *the same device* the app represents — one entry in the peer's list,
+// configured entirely from the app's own settings screen.
+//
+// Everything below reads the app's Flutter shared_preferences store, which on
+// Android lives in shared_prefs/FlutterSharedPreferences.xml with a "flutter."
+// prefix on every key.
+
+import (
+	"crypto/tls"
+	"encoding/json"
+	"encoding/xml"
+	"fmt"
+	"log"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+// appPrefsCandidates lists where the app's settings file may live.
+func appPrefsCandidates(pkg string) []string {
+	return []string{
+		fmt.Sprintf("/data/data/%s/shared_prefs/FlutterSharedPreferences.xml", pkg),
+		fmt.Sprintf("/data/user/0/%s/shared_prefs/FlutterSharedPreferences.xml", pkg),
+		fmt.Sprintf("/data/data/%s/files/app_flutter/FlutterSharedPreferences.xml", pkg),
+	}
+}
+
+// --- XML model ---------------------------------------------------------------
+
+type prefsDoc struct {
+	XMLName xml.Name     `xml:"map"`
+	Strings []prefString `xml:"string"`
+	Ints    []prefScalar `xml:"int"`
+	Longs   []prefScalar `xml:"long"`
+	Bools   []prefScalar `xml:"boolean"`
+	Sets    []prefStrSet `xml:"set"`
+	Floats  []prefScalar `xml:"float"`
+}
+
+type prefString struct {
+	Name  string `xml:"name,attr"`
+	Value string `xml:",chardata"`
+}
+
+type prefScalar struct {
+	Name  string `xml:"name,attr"`
+	Value string `xml:"value,attr"`
+}
+
+type prefStrSet struct {
+	Name    string       `xml:"name,attr"`
+	Strings []prefString `xml:"string"`
+}
+
+// securityContext is the JSON blob stored by the app under ls_security_context.
+type securityContext struct {
+	PrivateKey      string `json:"privateKey"`
+	PublicKey       string `json:"publicKey"`
+	Certificate     string `json:"certificate"`
+	CertificateHash string `json:"certificateHash"`
+}
+
+// appSettings is the subset of the app's configuration the daemon honours.
+type appSettings struct {
+	Alias       string
+	DeviceModel string
+	DeviceType  string
+	Port        int
+	HTTPS       bool
+	Fingerprint string // == certificateHash, the app's device identity
+	CertPEM     string
+	KeyPEM      string
+	Pin         string
+	QuickSave   string          // off | on | paired
+	Favorites   map[string]bool // fingerprints auto-accepted in "paired" mode
+	Whitelist   []string
+	Blacklist   []string
+	Source      string // file the settings were read from
+}
+
+// loadAppSettings reads and parses the app's settings file.
+func loadAppSettings(pkg, override string) (*appSettings, error) {
+	var candidates []string
+	if override != "" {
+		candidates = []string{override}
+	} else {
+		candidates = appPrefsCandidates(pkg)
+	}
+
+	var lastErr error
+	for _, path := range candidates {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		s, err := parseAppSettings(raw)
+		if err != nil {
+			lastErr = fmt.Errorf("%s: %w", path, err)
+			continue
+		}
+		s.Source = path
+		return s, nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no settings file found for %s", pkg)
+	}
+	return nil, lastErr
+}
+
+func parseAppSettings(raw []byte) (*appSettings, error) {
+	var doc prefsDoc
+	if err := xml.Unmarshal(raw, &doc); err != nil {
+		return nil, err
+	}
+
+	strs := make(map[string]string, len(doc.Strings))
+	for _, s := range doc.Strings {
+		strs[strings.TrimPrefix(s.Name, "flutter.")] = s.Value
+	}
+	nums := make(map[string]string, len(doc.Ints)+len(doc.Longs))
+	for _, v := range doc.Ints {
+		nums[strings.TrimPrefix(v.Name, "flutter.")] = v.Value
+	}
+	for _, v := range doc.Longs {
+		nums[strings.TrimPrefix(v.Name, "flutter.")] = v.Value
+	}
+	bools := make(map[string]bool, len(doc.Bools))
+	for _, v := range doc.Bools {
+		bools[strings.TrimPrefix(v.Name, "flutter.")] = v.Value == "true"
+	}
+	sets := make(map[string][]string, len(doc.Sets))
+	for _, s := range doc.Sets {
+		key := strings.TrimPrefix(s.Name, "flutter.")
+		values := make([]string, 0, len(s.Strings))
+		for _, item := range s.Strings {
+			values = append(values, item.Value)
+		}
+		sets[key] = values
+	}
+
+	s := &appSettings{
+		Alias:       strs["ls_alias"],
+		DeviceModel: strs["ls_device_model"],
+		DeviceType:  strs["ls_device_type"],
+		Port:        53317,
+		HTTPS:       true,
+		Pin:         strs["ls_receive_pin"],
+		QuickSave:   strs["ls_quick_save"],
+		Favorites:   map[string]bool{},
+		Whitelist:   sets["ls_network_whitelist"],
+		Blacklist:   sets["ls_network_blacklist"],
+	}
+	if s.Alias == "" {
+		return nil, fmt.Errorf("no ls_alias in settings")
+	}
+	if p, err := strconv.Atoi(nums["ls_port"]); err == nil && p > 0 {
+		s.Port = p
+	}
+	if v, ok := bools["ls_https"]; ok {
+		s.HTTPS = v
+	}
+	if s.QuickSave == "" {
+		s.QuickSave = "paired" // the app's own default
+	}
+
+	if rawCtx := strs["ls_security_context"]; rawCtx != "" {
+		var ctx securityContext
+		if err := json.Unmarshal([]byte(rawCtx), &ctx); err == nil {
+			s.Fingerprint = ctx.CertificateHash
+			s.CertPEM = ctx.Certificate
+			s.KeyPEM = ctx.PrivateKey
+		}
+	}
+
+	for _, entry := range sets["ls_favorites"] {
+		var fav struct {
+			Fingerprint string `json:"fingerprint"`
+		}
+		if err := json.Unmarshal([]byte(entry), &fav); err == nil && fav.Fingerprint != "" {
+			s.Favorites[strings.ToUpper(fav.Fingerprint)] = true
+		}
+	}
+	return s, nil
+}
+
+// tlsConfig builds a server config from the app's own certificate, so peers see
+// exactly the certificate they already know (same fingerprint, no re-trust).
+func (s *appSettings) tlsConfig() (*tls.Config, error) {
+	if s.CertPEM == "" || s.KeyPEM == "" {
+		return nil, fmt.Errorf("app settings carry no certificate")
+	}
+	cert, err := tls.X509KeyPair([]byte(s.CertPEM), []byte(s.KeyPEM))
+	if err != nil {
+		return nil, fmt.Errorf("app certificate unusable: %w", err)
+	}
+	return &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		// Ask for (but do not require) a client certificate: the app's own peers
+		// always present one, and declining to verify keeps us compatible with
+		// every client.
+		ClientAuth: tls.RequestClientCert,
+		MinVersion: tls.VersionTLS12,
+	}, nil
+}
+
+// --- sender policy -----------------------------------------------------------
+
+// senderPolicy decides whether a sender may upload. It mirrors the app's
+// settings: black/whitelist, receive PIN, and quick-save mode (off / on /
+// paired-with-favorites).
+type senderPolicy struct {
+	pin       string
+	quickSave string
+	favorites map[string]bool
+	whitelist []string
+	blacklist []string
+}
+
+func (s *appSettings) policy() senderPolicy {
+	return senderPolicy{
+		pin:       s.Pin,
+		quickSave: s.QuickSave,
+		favorites: s.Favorites,
+		whitelist: s.Whitelist,
+		blacklist: s.Blacklist,
+	}
+}
+
+// check returns the HTTP status to answer with and a human-readable reason.
+// Status 0 means "accepted".
+func (p senderPolicy) check(ip, fingerprint, pin string) (int, string) {
+	if matchAny(p.blacklist, ip) {
+		return 403, "blocked by the blacklist in the app settings"
+	}
+	if len(p.whitelist) > 0 && !matchAny(p.whitelist, ip) {
+		return 403, "sender is not in the whitelist from the app settings"
+	}
+	if p.pin != "" && pin != p.pin {
+		return 401, "wrong or missing PIN (set in the app)"
+	}
+	switch p.quickSave {
+	case "on":
+		return 0, ""
+	case "paired":
+		if p.favorites[strings.ToUpper(fingerprint)] {
+			return 0, ""
+		}
+		return 403, "quick save is 'paired' and this sender is not a favorite in the app"
+	default: // off
+		if p.pin != "" {
+			return 0, "" // a matching PIN stands in for the manual confirmation
+		}
+		return 403, "quick save is off in the app; enable it or set a receive PIN to allow unattended receives"
+	}
+}
+
+// matchAny reports whether ip matches any entry: exact IP, CIDR, or a
+// trailing-* prefix such as 192.168.0.*
+func matchAny(entries []string, ip string) bool {
+	parsed := net.ParseIP(ip)
+	for _, entry := range entries {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if strings.Contains(entry, "/") {
+			if _, network, err := net.ParseCIDR(entry); err == nil && parsed != nil && network.Contains(parsed) {
+				return true
+			}
+			continue
+		}
+		if strings.HasSuffix(entry, "*") {
+			if strings.HasPrefix(ip, strings.TrimSuffix(entry, "*")) {
+				return true
+			}
+			continue
+		}
+		if entry == ip {
+			return true
+		}
+	}
+	return false
+}
+
+// --- process detection -------------------------------------------------------
+
+// appProcessRunning reports whether the official app has a live process. The
+// daemon steps aside for it, so the app's server can bind its port.
+func appProcessRunning(pkg string) bool {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if name[0] < '0' || name[0] > '9' {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join("/proc", name, "cmdline"))
+		if err != nil || len(raw) == 0 {
+			continue
+		}
+		cmdline := strings.ReplaceAll(string(raw), "\x00", " ")
+		if strings.Contains(cmdline, pkg) {
+			return true
+		}
+	}
+	return false
+}
+
+// advertiseProtocol is what we put in announcements.
+func (s *appSettings) advertiseProtocol() string {
+	if s.HTTPS {
+		return "https"
+	}
+	return "http"
+}
+
+func (s *appSettings) logSummary() {
+	log.Printf("mirroring app settings from %s: alias=%q fingerprint=%s port=%d tls=%v pin=%v quickSave=%s favorites=%d whitelist=%d blacklist=%d",
+		s.Source, s.Alias, shortFingerprint(s.Fingerprint), s.Port, s.HTTPS,
+		s.Pin != "", s.QuickSave, len(s.Favorites), len(s.Whitelist), len(s.Blacklist))
+}
+
+func shortFingerprint(fp string) string {
+	if len(fp) <= 12 {
+		return fp
+	}
+	return fp[:12] + "…"
+}

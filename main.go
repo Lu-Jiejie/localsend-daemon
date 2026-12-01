@@ -5,20 +5,16 @@
 // orphan process owned by init, so Android's freezer / App Standby / Doze never
 // touch it.
 //
-// It implements only what a receiver needs:
-//   - multicast announcement (so PCs see the device in their list)
-//   - POST /api/localsend/v2/register
-//   - GET  /api/localsend/v2/info
-//   - POST /api/localsend/v2/prepare-upload   (optional PIN)
-//   - POST /api/localsend/v2/upload           (raw body -> file)
-//   - POST /api/localsend/v2/cancel
-//
-// It deliberately speaks plain HTTP. LocalSend peers use the protocol the device
-// announces (protocol: "http"), so no TLS / certificates are needed.
+// In its default "mirror" mode the daemon borrows the official app's identity
+// (alias, fingerprint, port, TLS certificate, PIN, quick-save mode, favorites,
+// IP filters) from the app's own settings file, and steps aside whenever the app
+// is running. Peers therefore see a single device whose behaviour is configured
+// entirely from the app.
 package main
 
 import (
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
@@ -40,6 +36,8 @@ const (
 	multicastGroup = "224.0.0.167"
 	// multicastPort is the fixed LocalSend discovery port.
 	multicastPort = 53317
+	// defaultAppPackage is the official Android app's package id.
+	defaultAppPackage = "org.localsend.localsend_app"
 )
 
 // Config is loaded from config.json next to the binary.
@@ -53,6 +51,21 @@ type Config struct {
 	DeviceType  string `json:"device_type"`
 	// AnnounceSeconds is how often the device announces itself on the network.
 	AnnounceSeconds int `json:"announce_seconds"`
+
+	// MirrorApp adopts the official app's identity and settings.
+	MirrorApp  bool   `json:"mirror_app"`
+	AppPackage string `json:"app_package"`
+	// AppPrefs overrides the settings file location (mainly for testing).
+	AppPrefs string `json:"app_prefs"`
+	// YieldToApp stands down while the official app is running.
+	YieldToApp bool `json:"yield_to_app"`
+	// HTTPS mirrors the app's TLS setting; only used when mirroring fails.
+	HTTPS bool `json:"https"`
+	// NoMulticastListen keeps the daemon from listening for announcements.
+	NoMulticastListen bool `json:"no_multicast_listen"`
+	// SimulateAppFile stands in for "the app is running" while the file exists,
+	// which makes the yield/standby behaviour testable off-device.
+	SimulateAppFile string `json:"simulate_app_file"`
 }
 
 func defaultConfig() Config {
@@ -60,9 +73,11 @@ func defaultConfig() Config {
 		Alias:           "Android 常驻",
 		Port:            53317,
 		DownloadDir:     defaultDownloadDir(),
-		Pin:             "",
 		DeviceType:      "mobile",
 		AnnounceSeconds: 10,
+		MirrorApp:       true,
+		AppPackage:      defaultAppPackage,
+		YieldToApp:      true,
 	}
 }
 
@@ -86,7 +101,6 @@ func loadConfig(path string) (Config, error) {
 		if !os.IsNotExist(err) {
 			return cfg, err
 		}
-		// First start: create the file so the user can edit it.
 		cfg.Fingerprint = randomHex(16)
 		if cfg.DeviceModel == "" {
 			cfg.DeviceModel = hostModel()
@@ -110,6 +124,9 @@ func loadConfig(path string) (Config, error) {
 	}
 	if cfg.AnnounceSeconds <= 0 {
 		cfg.AnnounceSeconds = 10
+	}
+	if cfg.AppPackage == "" {
+		cfg.AppPackage = defaultAppPackage
 	}
 	return cfg, nil
 }
@@ -181,28 +198,33 @@ type RegisterResponse struct {
 // App holds the daemon state.
 type App struct {
 	cfg   Config
-	self  DeviceInfo
 	start time.Time
+	mux   *http.ServeMux
 
-	mu  sync.Mutex
-	cur *session // at most one active upload session, like LocalSend
+	mu       sync.Mutex
+	cur      *session     // at most one active upload session, like LocalSend
+	set      *appSettings // mirrored app settings; nil when unavailable
+	self     DeviceInfo   // current identity we advertise
+	serving  bool         // HTTP listener is up
+	yielding bool         // standing by for the official app
 }
 
 func newApp(cfg Config) *App {
-	return &App{
-		cfg: cfg,
-		self: DeviceInfo{
-			Alias:       cfg.Alias,
-			Version:     protocolVersion,
-			DeviceModel: cfg.DeviceModel,
-			DeviceType:  cfg.DeviceType,
-			Fingerprint: cfg.Fingerprint,
-			Port:        cfg.Port,
-			Protocol:    "http",
-			Download:    false,
-		},
-		start: time.Now(),
+	a := &App{cfg: cfg, start: time.Now()}
+	a.self = DeviceInfo{
+		Alias:       cfg.Alias,
+		Version:     protocolVersion,
+		DeviceModel: cfg.DeviceModel,
+		DeviceType:  cfg.DeviceType,
+		Fingerprint: cfg.Fingerprint,
+		Port:        cfg.Port,
+		Protocol:    "http",
+		Download:    false,
 	}
+	if cfg.HTTPS {
+		a.self.Protocol = "https"
+	}
+	return a
 }
 
 func main() {
@@ -214,7 +236,11 @@ func main() {
 	cfgPath := flag.String("config", filepath.Join(exeDir, "config.json"), "path to config.json")
 	portOverride := flag.Int("port", 0, "override HTTP port")
 	dirOverride := flag.String("dir", "", "override download directory")
-	noListen := flag.Bool("no-multicast-listen", false, "do not listen for multicast announcements (announce only)")
+	prefsOverride := flag.String("app-prefs", "", "override the app settings file")
+	noListen := flag.Bool("no-multicast-listen", false, "do not listen for announcements (announce only)")
+	noMirror := flag.Bool("no-mirror", false, "do not mirror the official app's identity/settings")
+	noYield := flag.Bool("no-yield", false, "keep listening even while the official app runs")
+	simulateApp := flag.String("simulate-app-file", "", "treat the app as running while this file exists (testing aid)")
 	flag.Parse()
 
 	cfg, err := loadConfig(*cfgPath)
@@ -227,75 +253,287 @@ func main() {
 	if *dirOverride != "" {
 		cfg.DownloadDir = *dirOverride
 	}
+	if *prefsOverride != "" {
+		cfg.AppPrefs = *prefsOverride
+	}
+	if *noMirror {
+		cfg.MirrorApp = false
+	}
+	if *noYield {
+		cfg.YieldToApp = false
+	}
+	if *noListen {
+		cfg.NoMulticastListen = true
+	}
+	if *simulateApp != "" {
+		cfg.SimulateAppFile = *simulateApp
+	}
 	if err := os.MkdirAll(cfg.DownloadDir, 0o755); err != nil {
 		log.Printf("warning: cannot create download dir %s: %v", cfg.DownloadDir, err)
 	}
 
 	app := newApp(cfg)
-	log.Printf("localsend-recv: alias=%q model=%q fingerprint=%s port=%d dir=%s",
-		app.self.Alias, app.self.DeviceModel, app.self.Fingerprint, cfg.Port, cfg.DownloadDir)
+	app.refresh()
+	app.mux = app.routes()
 
-	// HTTP server (the receiver API).
-	mux := http.NewServeMux()
-	mux.HandleFunc("/api/localsend/v2/register", app.handleRegister)
-	mux.HandleFunc("/api/localsend/v2/info", app.handleInfo)
-	mux.HandleFunc("/api/localsend/v2/prepare-upload", app.handlePrepareUpload)
-	mux.HandleFunc("/api/localsend/v2/upload", app.handleUpload)
-	mux.HandleFunc("/api/localsend/v2/cancel", app.handleCancel)
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/" {
-			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			fmt.Fprintf(w, "localsend-recv (%s)\nalias: %s\nuptime: %s\n", protocolVersion, app.self.Alias, time.Since(app.start).Round(time.Second))
-			return
-		}
-		http.NotFound(w, r)
-	})
+	log.Printf("localsend-recv %s: dir=%s mirror=%v yield=%v", protocolVersion, cfg.DownloadDir, cfg.MirrorApp, cfg.YieldToApp)
 
-	srv := &http.Server{
-		Addr:              fmt.Sprintf(":%d", cfg.Port),
-		Handler:           mux,
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-
-	go func() {
-		log.Printf("HTTP listening on :%d", cfg.Port)
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("http server: %v", err)
-		}
-	}()
-
-	// Discovery.
-	if !*noListen {
-		go app.listenMulticast()
-	}
 	go app.announceLoop()
+	go app.runNetwork()
 
-	select {} // run forever; init/the module supervises the process
+	select {} // run forever; the module supervises the process
 }
 
-// announceLoop sends a burst at start-up and then re-announces periodically, so
-// a PC that opens its send tab later still sees the device.
-func (a *App) announceLoop() {
-	for i := 0; i < 3; i++ {
-		a.announce()
-		time.Sleep(300 * time.Millisecond)
+// routes builds the receiver API.
+func (a *App) routes() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/localsend/v2/register", a.handleRegister)
+	mux.HandleFunc("/api/localsend/v2/info", a.handleInfo)
+	mux.HandleFunc("/api/localsend/v2/prepare-upload", a.handlePrepareUpload)
+	mux.HandleFunc("/api/localsend/v2/upload", a.handleUpload)
+	mux.HandleFunc("/api/localsend/v2/cancel", a.handleCancel)
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		self, set := a.snapshot()
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		fmt.Fprintf(w, "localsend-recv (%s)\nalias: %s\nfingerprint: %s\nport: %d\nprotocol: %s\nuptime: %s\n",
+			protocolVersion, self.Alias, self.Fingerprint, self.Port, self.Protocol,
+			time.Since(a.start).Round(time.Second))
+		if set != nil {
+			fmt.Fprintf(w, "settings: %s\nquick save: %s\nreceive pin: %v\nfavorites: %d\n",
+				set.Source, set.QuickSave, set.Pin != "", len(set.Favorites))
+		} else {
+			fmt.Fprint(w, "settings: (own config, app mirroring unavailable)\n")
+		}
+	})
+	return mux
+}
+
+// refresh (re)loads the mirrored app settings and recomputes our identity.
+// It reports whether the listening parameters changed.
+func (a *App) refresh() bool {
+	var set *appSettings
+	if a.cfg.MirrorApp {
+		loaded, err := loadAppSettings(a.cfg.AppPackage, a.cfg.AppPrefs)
+		if err != nil {
+			log.Printf("mirror unavailable: %v", err)
+		} else {
+			set = loaded
+		}
 	}
+
+	next := DeviceInfo{
+		Alias:       a.cfg.Alias,
+		Version:     protocolVersion,
+		DeviceModel: a.cfg.DeviceModel,
+		DeviceType:  a.cfg.DeviceType,
+		Fingerprint: a.cfg.Fingerprint,
+		Port:        a.cfg.Port,
+		Protocol:    "http",
+	}
+	if a.cfg.HTTPS {
+		next.Protocol = "https"
+	}
+	if set != nil {
+		next.Alias = set.Alias
+		next.Fingerprint = set.Fingerprint
+		next.Port = set.Port
+		next.Protocol = set.advertiseProtocol()
+		if set.DeviceModel != "" {
+			next.DeviceModel = set.DeviceModel
+		}
+		if set.DeviceType != "" {
+			next.DeviceType = set.DeviceType
+		}
+		if next.Fingerprint == "" {
+			next.Fingerprint = a.cfg.Fingerprint
+		}
+	}
+
+	a.mu.Lock()
+	changed := a.self.Port != next.Port || a.self.Protocol != next.Protocol || a.self.Fingerprint != next.Fingerprint
+	a.set = set
+	a.self = next
+	a.mu.Unlock()
+
+	if set != nil {
+		set.logSummary()
+	}
+	return changed
+}
+
+func (a *App) snapshot() (DeviceInfo, *appSettings) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.self, a.set
+}
+
+// policy returns the accept rules: mirrored from the app when possible,
+// otherwise the daemon's own config.
+func (a *App) policy() senderPolicy {
+	a.mu.Lock()
+	set := a.set
+	a.mu.Unlock()
+	if set != nil {
+		return set.policy()
+	}
+	return senderPolicy{pin: a.cfg.Pin, quickSave: "on"}
+}
+
+func (a *App) isServing() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.serving
+}
+
+func (a *App) setServing(v bool) {
+	a.mu.Lock()
+	a.serving = v
+	a.mu.Unlock()
+}
+
+func (a *App) setYielding(v bool) {
+	a.mu.Lock()
+	changed := a.yielding != v
+	a.yielding = v
+	a.mu.Unlock()
+	if !changed {
+		return
+	}
+	if v {
+		log.Printf("official app is running — standing by until it exits")
+	} else {
+		log.Printf("official app is gone — taking the port back")
+	}
+}
+
+// appRunning reports whether the official app currently holds the device, so we
+// must step aside. On device this is a /proc scan; a marker file can stand in for
+// it during tests.
+func (a *App) appRunning() bool {
+	if a.cfg.SimulateAppFile != "" {
+		if _, err := os.Stat(a.cfg.SimulateAppFile); err == nil {
+			return true
+		}
+	}
+	return appProcessRunning(a.cfg.AppPackage)
+}
+
+// runNetwork keeps the listener alive: it stands by while the official app runs
+// (so the app can bind its port), and takes over again when the app is gone.
+func (a *App) runNetwork() {
+	for {
+		if a.cfg.YieldToApp && a.appRunning() {
+			a.setYielding(true)
+			time.Sleep(500 * time.Millisecond)
+			continue
+		}
+		a.setYielding(false)
+
+		if a.refresh() && a.isServing() {
+			log.Printf("identity changed — restarting the listener")
+		}
+		self, _ := a.snapshot()
+
+		ln, err := net.Listen("tcp", fmt.Sprintf(":%d", self.Port))
+		if err != nil {
+			log.Printf("cannot listen on :%d: %v (retrying in 3s)", self.Port, err)
+			time.Sleep(3 * time.Second)
+			continue
+		}
+		if strings.EqualFold(self.Protocol, "https") {
+			a.mu.Lock()
+			set := a.set
+			a.mu.Unlock()
+			if set == nil {
+				log.Printf("protocol is https but app settings are unavailable — cannot serve TLS")
+				ln.Close()
+				time.Sleep(3 * time.Second)
+				continue
+			}
+			tlsCfg, err := set.tlsConfig()
+			if err != nil {
+				log.Printf("%v — serving plain HTTP instead", err)
+			} else {
+				ln = tls.NewListener(ln, tlsCfg)
+			}
+		}
+
+		udp := a.openMulticast()
+		srv := &http.Server{Handler: a.mux, ReadHeaderTimeout: 10 * time.Second}
+		a.setServing(true)
+		log.Printf("serving on :%d (%s) as %q", self.Port, self.Protocol, self.Alias)
+		go a.watchApp(srv, ln, udp)
+		if udp != nil {
+			go a.readMulticast(udp)
+		}
+
+		err = srv.Serve(ln)
+		a.setServing(false)
+		if udp != nil {
+			udp.Close()
+		}
+		if err != nil && err != http.ErrServerClosed && !isClosedErr(err) {
+			log.Printf("server stopped: %v", err)
+		}
+		time.Sleep(time.Second)
+	}
+}
+
+// watchApp closes the listeners when the official app appears, and refreshes the
+// mirrored settings periodically so edits in the app take effect without a
+// restart.
+func (a *App) watchApp(srv *http.Server, ln net.Listener, udp *net.UDPConn) {
+	ticker := time.NewTicker(300 * time.Millisecond)
+	defer ticker.Stop()
+	ticks := 0
+	for range ticker.C {
+		ticks++
+		if a.cfg.YieldToApp && a.appRunning() {
+			a.setYielding(true)
+			if udp != nil {
+				udp.Close()
+			}
+			srv.Close()
+			ln.Close()
+			return
+		}
+		if ticks%33 == 0 { // every ~10s
+			a.refresh()
+		}
+	}
+}
+
+func isClosedErr(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "use of closed network connection")
+}
+
+// announceLoop keeps telling the network we exist, but only while we actually
+// serve (a peer must never be pointed at a port we do not hold).
+func (a *App) announceLoop() {
 	interval := time.Duration(a.cfg.AnnounceSeconds) * time.Second
 	for {
-		time.Sleep(interval)
-		a.announce()
+		if a.isServing() {
+			a.announce()
+			time.Sleep(interval)
+			continue
+		}
+		time.Sleep(time.Second)
 	}
 }
 
 // announce sends the multicast announcement out of every usable IPv4 interface.
 func (a *App) announce() {
-	payload, err := json.Marshal(a.self)
+	self, _ := a.snapshot()
+	payload, err := json.Marshal(self)
 	if err != nil {
 		return
 	}
 	group := &net.UDPAddr{IP: net.ParseIP(multicastGroup), Port: multicastPort}
 
-	sent := 0
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		log.Printf("announce: interfaces: %v", err)
@@ -323,50 +561,45 @@ func (a *App) announce() {
 				continue
 			}
 			_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-			if _, err := conn.Write(payload); err == nil {
-				sent++
-			}
+			_, _ = conn.Write(payload)
 			_ = conn.Close()
 			break // one address per interface is enough
 		}
 	}
-	if sent == 0 {
-		log.Printf("announce: no usable interface (payload %d bytes)", len(payload))
-	}
 }
 
-// listenMulticast hears announcements of other devices and registers with them,
-// so a fresh PC shows up in our logs immediately. Best effort: on Android the
-// Wi-Fi driver may filter multicast for unprivileged sockets, and on a PC the
-// port may already be owned by the LocalSend app.
-func (a *App) listenMulticast() {
+// openMulticast tries to listen for announcements. Best effort: the port is
+// usually owned by the app or the OS may filter multicast for us.
+func (a *App) openMulticast() *net.UDPConn {
+	if a.cfg.NoMulticastListen {
+		return nil
+	}
 	group := &net.UDPAddr{IP: net.ParseIP(multicastGroup), Port: multicastPort}
 	conn, err := net.ListenMulticastUDP("udp4", nil, group)
 	if err != nil {
 		log.Printf("multicast receive unavailable (%v) — announce-only mode", err)
-		return
+		return nil
 	}
-	defer conn.Close()
 	_ = conn.SetReadBuffer(1 << 20)
-	log.Printf("multicast listening on %s:%d", multicastGroup, multicastPort)
+	return conn
+}
 
+// readMulticast hears announcements of other devices and registers with them, so
+// a fresh PC shows up in our logs immediately and we appear in its list.
+func (a *App) readMulticast(conn *net.UDPConn) {
+	self, _ := a.snapshot()
 	buf := make([]byte, 64*1024)
 	for {
 		n, src, err := conn.ReadFromUDP(buf)
 		if err != nil {
-			log.Printf("multicast read: %v", err)
-			time.Sleep(time.Second)
-			continue
+			return // listener closed
 		}
 		var info DeviceInfo
 		if err := json.Unmarshal(buf[:n], &info); err != nil {
 			continue
 		}
-		if info.Fingerprint == a.self.Fingerprint || info.Alias == "" {
+		if info.Fingerprint == self.Fingerprint || info.Alias == "" {
 			continue // our own announcement bouncing back
-		}
-		if info.Protocol != "http" {
-			continue // we cannot talk TLS (no client certificate)
 		}
 		log.Printf("heard announcement: %q at %s (%s:%d)", info.Alias, src.IP, info.Protocol, info.Port)
 		go a.registerWith(src.IP.String(), info.Port)
@@ -379,10 +612,12 @@ func (a *App) registerWith(host string, port int) {
 	if port <= 0 {
 		port = 53317
 	}
-	body, err := json.Marshal(a.self)
+	self, _ := a.snapshot()
+	body, err := json.Marshal(self)
 	if err != nil {
 		return
 	}
+	// We answer in plaintext: it is our only way to reach a peer we just heard.
 	url := fmt.Sprintf("http://%s:%d/api/localsend/v2/register", host, port)
 	client := &http.Client{Timeout: 3 * time.Second}
 	resp, err := client.Post(url, "application/json", strings.NewReader(string(body)))

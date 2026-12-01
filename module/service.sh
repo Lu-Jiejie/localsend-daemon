@@ -33,7 +33,9 @@ if [ ! -f "$DATA/config.json" ]; then
     "fingerprint": "",
     "device_model": "$MODEL",
     "device_type": "mobile",
-    "announce_seconds": 10
+    "announce_seconds": 10,
+    "mirror_app": true,
+    "yield_to_app": true
 }
 EOF
     chmod 600 "$DATA/config.json"
