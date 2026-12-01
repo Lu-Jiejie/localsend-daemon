@@ -2,6 +2,7 @@
 
 *给已 root 的安卓设备用的、非官方的 LocalSend 常驻接收端*
 
+![release](https://img.shields.io/github/v/release/Lu-Jiejie/localsend-daemon?style=flat-square)
 ![platform](https://img.shields.io/badge/platform-Android%208%2B%20(root)-3ddc84?style=flat-square)
 ![module](https://img.shields.io/badge/Magisk%20%7C%20KernelSU%20%7C%20APatch-module-orange?style=flat-square)
 ![protocol](https://img.shields.io/badge/LocalSend%20protocol-v2.2-0468d7?style=flat-square)
@@ -37,11 +38,16 @@ LocalSend 的安卓端只在**传输进行中**持有前台服务。一旦进程
 
 ## 安装
 
+到 [Releases](https://github.com/Lu-Jiejie/localsend-daemon/releases/latest) 下载 **`localsend-daemon-v0.4.0.zip`**，在 KernelSU / Magisk / APatch 里"模块 → 从本地安装"刷入。用命令行也行：
+
 ```bash
-adb push dist/localsend-daemon-v0.4.0.zip /sdcard/Download/
+curl -LO https://github.com/Lu-Jiejie/localsend-daemon/releases/latest/download/localsend-daemon-v0.4.0.zip
+adb push localsend-daemon-v0.4.0.zip /sdcard/Download/
 adb shell su -c 'ksud module install /sdcard/Download/localsend-daemon-v0.4.0.zip'        # KernelSU
 adb shell su -c 'magisk --install-module /sdcard/Download/localsend-daemon-v0.4.0.zip'   # Magisk
 ```
+
+想自己编译：`pwsh -File build.ps1` 会把同样的 zip 生成到 `dist/`（见[构建](#构建)）。
 
 重启生效，或立刻启动：`su -c 'sh /data/adb/modules/localsend_daemon/service.sh'`。
 
