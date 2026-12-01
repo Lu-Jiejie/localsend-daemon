@@ -32,7 +32,9 @@
 | 收藏设备 | `paired` 模式下的白名单 |
 | 网络黑/白名单 | 不匹配黑名单、且满足白名单才放行 |
 | 接收目录 | App 里「保存到文件夹」选的位置（`/storage/emulated/N/…` 自动换成 root 能写的 `/data/media/N/…`） |
-| 设备型号/类型 | 电脑端图标与描述所用 |
+| 设备型号/类型 | 电脑端图标与描述所用；型号与 App 完全一致（见下） |
+
+关于「设备型号」：官方 App 在 Android 上报的**不是** `ro.product.model`，而是品牌（`device_info_helper.dart` 里 `deviceInfo.brand.toCase(CaseStyle.pascal)`）。所以 App 里显示 `Redmi`，本模块也用 `getprop ro.product.brand` 算出 `Redmi`；如果你在 App 的高级设置里手动填了型号（`ls_device_model`），就以你的值为准。`config.json` 里的 `device_model` 在镜像模式下**不再参与**，不会出现「App 是 Redmi、后台是 23113RKC6C」这种对不上的情况。
 
 于是：
 
@@ -120,7 +122,7 @@ serving on :53317 (https) as "…"
     "download_dir": "",
     "pin": "",
     "fingerprint": "",
-    "device_model": "Pixel 8",
+    "device_model": "",
     "device_type": "mobile",
     "announce_seconds": 10,
     "mirror_app": true,
@@ -165,6 +167,7 @@ module/            Magisk/KernelSU 模块骨架
   uninstall.sh     卸载清理
 test_smoke.py      协议冒烟测试（36 项：错误码/路径穿越/重名/size 校验/镜像/让位）
 mirror_test.go     Go 单元测试（接收目录映射、放行策略）
+model_test.go      Go 单元测试（型号与 App 一致：品牌 Pascal 化）
 tls_check.py       用真实 settings.json 校验 TLS 证书与 App 指纹一致
 build.ps1          交叉编译 + 打包模块 zip
 ```

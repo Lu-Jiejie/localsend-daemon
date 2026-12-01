@@ -20,10 +20,9 @@ case "$ABI" in
     *)       BIN="$MODDIR/bin/localsend-recv-arm64" ;;
 esac
 
-# Seed a config on first run so the user has something to edit.
+# Seed a config on first run. With mirror_app on, everything below is just a
+# fallback: alias/fingerprint/port/PIN/destination/model all come from the app.
 if [ ! -f "$DATA/config.json" ]; then
-    MODEL=$(getprop ro.product.model)
-    [ -z "$MODEL" ] && MODEL="Android"
     cat > "$DATA/config.json" <<EOF
 {
     "alias": "常驻接收",
@@ -31,7 +30,7 @@ if [ ! -f "$DATA/config.json" ]; then
     "download_dir": "",
     "pin": "",
     "fingerprint": "",
-    "device_model": "$MODEL",
+    "device_model": "",
     "device_type": "mobile",
     "announce_seconds": 10,
     "mirror_app": true,

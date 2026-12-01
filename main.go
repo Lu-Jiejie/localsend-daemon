@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -150,7 +151,19 @@ func saveConfig(path string, cfg Config) error {
 	return os.WriteFile(path, raw, 0o644)
 }
 
+// hostModel reproduces what the app reports on Android: the device brand run
+// through slangs CaseStyle.pascal, i.e. "redmi" -> "Redmi"
+// (app/lib/util/native/device_info_helper.dart: deviceModel = deviceInfo.brand
+// .toCase(CaseStyle.pascal)). Reporting ro.product.model here instead is what
+// made the same device show up as "Redmi" with the app and "23113RKC6C" with
+// the daemon.
 func hostModel() string {
+	if brand := getprop("ro.product.brand"); brand != "" {
+		return pascalCase(brand)
+	}
+	if model := getprop("ro.product.model"); model != "" {
+		return model
+	}
 	if b, err := os.ReadFile("/proc/device-tree/model"); err == nil {
 		if s := strings.TrimRight(string(b), "\x00\n"); s != "" {
 			return s
@@ -160,6 +173,30 @@ func hostModel() string {
 		return name
 	}
 	return "Android"
+}
+
+// getprop reads an Android system property. The daemon runs as root, so exec is
+// available; outside Android (local testing) it simply returns "".
+func getprop(name string) string {
+	for _, bin := range []string{"getprop", "/system/bin/getprop"} {
+		out, err := exec.Command(bin, name).Output()
+		if err != nil {
+			continue
+		}
+		if v := strings.TrimSpace(string(out)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// pascalCase upper-cases the first rune, matching CaseStyle.pascal for the
+// single-word ASCII brands Android reports ("Redmi", "Google", "Samsung").
+func pascalCase(s string) string {
+	if s == "" {
+		return s
+	}
+	return strings.ToUpper(s[:1]) + s[1:]
 }
 
 func randomHex(n int) string {
@@ -280,8 +317,10 @@ func main() {
 	if *simulateApp != "" {
 		cfg.SimulateAppFile = *simulateApp
 	}
-	if err := os.MkdirAll(cfg.DownloadDir, 0o755); err != nil {
-		log.Printf("warning: cannot create download dir %s: %v", cfg.DownloadDir, err)
+	if cfg.DownloadDir != "" {
+		if err := os.MkdirAll(cfg.DownloadDir, 0o755); err != nil {
+			log.Printf("warning: cannot create download dir %s: %v", cfg.DownloadDir, err)
+		}
 	}
 
 	app := newApp(cfg)
@@ -356,6 +395,10 @@ func (a *App) refresh() bool {
 		next.Protocol = set.advertiseProtocol()
 		if set.DeviceModel != "" {
 			next.DeviceModel = set.DeviceModel
+		} else {
+			// The app has no model override, so it reports the brand; do the same
+			// instead of reusing config.json's device_model.
+			next.DeviceModel = hostModel()
 		}
 		if set.DeviceType != "" {
 			next.DeviceType = set.DeviceType

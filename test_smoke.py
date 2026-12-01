@@ -165,6 +165,50 @@ def mirror_checks(exe, workdir):
         log.close()
 
 
+NO_MODEL_PREFS = """<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
+<map>
+    <string name="flutter.ls_alias">手机</string>
+    <long name="flutter.ls_port" value="{port}" />
+    <boolean name="flutter.ls_https" value="false" />
+    <string name="flutter.ls_quick_save">on</string>
+</map>
+"""
+
+
+def model_checks(exe, workdir):
+    """The app reports the *brand* (device_info_helper: androidInfo.brand), so a
+    stale config.json device_model must not leak into the device list."""
+    port = free_port()
+    prefs = os.path.join(workdir, "FlutterSharedPreferences_nomodel.xml")
+    with open(prefs, "w", encoding="utf-8") as f:
+        f.write(NO_MODEL_PREFS.format(port=port))
+
+    cfg = os.path.join(workdir, "config_nomodel.json")
+    with open(cfg, "w", encoding="utf-8") as f:
+        json.dump({"device_model": "23113RKC6C"}, f)
+
+    log = open(os.path.join(workdir, "daemon_nomodel.log"), "w", encoding="utf-8")
+    proc = subprocess.Popen(
+        [exe, "-config", cfg, "-app-prefs", prefs, "-no-multicast-listen"],
+        stdout=log, stderr=subprocess.STDOUT,
+    )
+    try:
+        if not wait_port(port):
+            check("model: daemon listens", False, str(port))
+            return
+        _, raw = request("GET", port, "/api/localsend/v2/info")
+        info = json_of(raw) or {}
+        model = info.get("deviceModel") or ""
+        check(
+            "model: no app override -> daemon's own brand, not config device_model",
+            bool(model) and model != "23113RKC6C",
+            str(info),
+        )
+    finally:
+        proc.terminate()
+        log.close()
+
+
 def yield_checks(exe, workdir):
     """While the app runs the daemon must release the port, and take it back."""
     port = free_port()
@@ -336,6 +380,9 @@ def main():
 
         # --- mirror mode --------------------------------------------------------
         mirror_checks(exe, workdir)
+
+        # --- model without an app override --------------------------------------
+        model_checks(exe, workdir)
 
         # --- yield / standby ----------------------------------------------------
         yield_checks(exe, workdir)
