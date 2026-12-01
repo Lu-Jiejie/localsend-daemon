@@ -30,6 +30,7 @@ type runtimeSnapshot struct {
 	AppRunning  bool   `json:"app_running"`
 	UptimeSec   int64  `json:"uptime_seconds"`
 	Updated     string `json:"updated"`
+	UpdatedSec  int64  `json:"updated_epoch"`
 }
 
 // writeRuntime publishes the snapshot atomically (temp file + rename), so the UI
@@ -53,9 +54,14 @@ func (a *App) writeRuntime() {
 		Serving:     a.serving,
 		UptimeSec:   int64(time.Since(a.start).Seconds()),
 		Updated:     time.Now().Format(time.RFC3339),
+		UpdatedSec:  time.Now().Unix(),
 	}
 	a.mu.Unlock()
 	snap.AppRunning = a.appRunning()
+
+	// The module list is refreshed far more often than the panel is opened, so
+	// keep its description line in step with the state as well.
+	a.updateDescription(a.descriptionStatus())
 
 	raw, err := json.MarshalIndent(snap, "", "    ")
 	if err != nil {

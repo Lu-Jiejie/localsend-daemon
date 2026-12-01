@@ -69,6 +69,9 @@ type Config struct {
 	SimulateAppFile string `json:"simulate_app_file"`
 	// StateFile is where the runtime snapshot for the module UI is published.
 	StateFile string `json:"state_file"`
+	// ModuleProp is the module's own module.prop, kept in sync so the manager
+	// list shows the current state.
+	ModuleProp string `json:"module_prop"`
 
 	// dirFromConfig records whether download_dir was set explicitly; otherwise
 	// the app's own destination is mirrored.
@@ -257,10 +260,11 @@ type App struct {
 	serving  bool         // HTTP listener is up
 	yielding bool         // standing by for the official app
 	dir      string       // effective download directory
+	watch    *procWatch   // memoised "is the official app running" probe
 }
 
 func newApp(cfg Config) *App {
-	a := &App{cfg: cfg, start: time.Now(), dir: cfg.DownloadDir}
+	a := &App{cfg: cfg, start: time.Now(), dir: cfg.DownloadDir, watch: newProcWatch(cfg.AppPackage)}
 	a.self = DeviceInfo{
 		Alias:       cfg.Alias,
 		Version:     protocolVersion,
@@ -519,15 +523,18 @@ func (a *App) setYielding(v bool) {
 }
 
 // appRunning reports whether the official app currently holds the device, so we
-// must step aside. On device this is a /proc scan; a marker file can stand in for
-// it during tests.
+// must step aside. The pid scan is memoised; a marker file can stand in for it
+// during tests.
 func (a *App) appRunning() bool {
 	if a.cfg.SimulateAppFile != "" {
 		if _, err := os.Stat(a.cfg.SimulateAppFile); err == nil {
 			return true
 		}
 	}
-	return appProcessRunning(a.cfg.AppPackage)
+	if a.watch == nil {
+		a.watch = newProcWatch(a.cfg.AppPackage)
+	}
+	return a.watch.running()
 }
 
 // runNetwork keeps the listener alive: it stands by while the official app runs
@@ -536,7 +543,9 @@ func (a *App) runNetwork() {
 	for {
 		if a.cfg.YieldToApp && a.appRunning() {
 			a.setYielding(true)
-			time.Sleep(500 * time.Millisecond)
+			// Taking the port back matters far less than giving it up, and the
+			// app can stay open for hours — so idle here at 1s, not 500ms.
+			time.Sleep(time.Second)
 			continue
 		}
 		a.setYielding(false)

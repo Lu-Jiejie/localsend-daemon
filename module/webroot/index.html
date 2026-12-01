@@ -122,6 +122,7 @@
     info: "状态", log: "日志", showLog: "查看", hideLog: "收起",
     running: "运行中", stopped: "已停止", standby: "让位给官方 App",
     starting: "启动中…", error: "未运行（状态异常）", unknown: "读取中…", busy: "处理中…",
+    readFail: "读不到状态", readFailHint: "面板没能解析 ctl.sh 的回复，原文如下：",
     errorHint: "状态文件记着“运行中”，但没有找到进程。点上面「启动」即可拉起，或看看日志里最后几行。",
     alias: "别名", port: "端口", protocol: "协议", model: "型号",
     dir: "接收目录", mirror: "镜像 App 设置", yield: "让位模式", supervised: "看门狗",
@@ -135,6 +136,7 @@
     info: "Status", log: "Log", showLog: "Show", hideLog: "Hide",
     running: "Running", stopped: "Stopped", standby: "Standing by for the app",
     starting: "Starting…", error: "Not running (stale state)", unknown: "Loading…", busy: "Working…",
+    readFail: "No status", readFailHint: "The panel could not parse ctl.sh's reply. Raw output:",
     errorHint: "The state file says \"running\" but no process was found. Tap Start above, or check the last log lines.",
     alias: "Alias", port: "Port", protocol: "Protocol", model: "Model",
     dir: "Save to", mirror: "Mirror app settings", yield: "Yield to app", supervised: "Supervisor",
@@ -146,19 +148,38 @@
 
   var MODDIR = (function () {
     // webroot/index.html lives directly inside the module directory, so the
-    // module path falls out of our own URL — no hardcoded id.
+    // module path usually falls out of our own URL. Managers that serve the page
+    // from a fixed host hand the id over as a query parameter instead.
     try {
       var m = location.pathname.match(/^(.*)\/webroot\/[^/]*$/);
       if (m && m[1]) return m[1];
+      var q = location.search.match(/[?&]id=([\w.\-]+)/);
+      if (q && q[1]) return "/data/adb/modules/" + q[1];
     } catch (e) {}
     return "/data/adb/modules/localsend_daemon";
   })();
   var CTL = "sh " + MODDIR + "/ctl.sh";
 
+  // White screens cannot be inspected from outside, so leave one line behind:
+  // it proves whether this document ran inside the manager's WebView at all.
+  function beacon(text) {
+    try {
+      if (!bridge()) return;
+      sh("echo '" + text + "' > /data/local/tmp/localsend-daemon-webui.log 2>/dev/null; " +
+         "chmod 666 /data/local/tmp/localsend-daemon-webui.log 2>/dev/null").catch(function () {});
+    } catch (e) {}
+  }
+
   var $ = function (id) { return document.getElementById(id); };
   var logVisible = false;
   var working = false;
+  var inFlight = false;
+  var beaconed = false;
   var lastState = "";
+
+  function lastHeight() {
+    try { return Math.round(document.body.getBoundingClientRect().height); } catch (e) { return 0; }
+  }
 
   function bridge() {
     var c = [window.ksu, window.ksud, window.KernelSU, window.kernelsu];
@@ -168,17 +189,58 @@
     return null;
   }
 
+  function normOut(r) {
+    if (typeof r === "string") return r;
+    if (r && typeof r === "object") {
+      // Managers differ in the shape they hand back; take the first string.
+      var keys = ["stdout", "result", "out", "output", "data", "message"];
+      for (var i = 0; i < keys.length; i++) {
+        if (typeof r[keys[i]] === "string") return r[keys[i]];
+      }
+      return JSON.stringify(r);
+    }
+    return String(r == null ? "" : r);
+  }
+
+  // Run a command without blocking the WebView: the callback form returns at
+  // once and hands the output to a global function later. Managers that block
+  // and return the output instead take the same path.
+  var cbSeq = 0;
   function sh(cmd) {
     var b = bridge();
     if (!b) return Promise.reject(new Error("no-bridge"));
-    return Promise.resolve(b.exec(cmd)).then(function (r) {
-      if (typeof r === "string") return r;
-      if (r && typeof r === "object") {
-        if (typeof r.stdout === "string") return r.stdout;
-        if (typeof r.result === "string") return r.result;
+    return new Promise(function (resolve) {
+      var done = false;
+      function finish(v) {
+        if (done) return;
+        done = true;
+        resolve(normOut(v));
       }
-      return String(r == null ? "" : r);
+      var name = "_lsdcb" + (++cbSeq);
+      window[name] = function (code, out) {
+        try { delete window[name]; } catch (e) {}
+        finish(out);
+      };
+      var r;
+      try {
+        r = b.exec(cmd, "{}", name);
+      } catch (e) {
+        try { delete window[name]; } catch (e2) {}
+        finish("");
+        return;
+      }
+      if (typeof r === "string" && r.replace(/\s/g, "") !== "") { finish(r); return; }
+      if (r && typeof r === "object") { finish(r); return; }
+      // A callback that never arrives must not freeze the panel.
+      setTimeout(function () {
+        try { delete window[name]; } catch (e) {}
+        finish("");
+      }, 8000);
     });
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   }
 
   function toast(msg) {
@@ -285,15 +347,36 @@
     parts.forEach(function (n) { info.appendChild(n); });
   }
 
+  // ctl.sh wraps its JSON in nothing, but a manager may prefix a line, so cut
+  // to the outermost braces instead of trusting the whole string.
+  function readStatus() {
+    return sh(CTL + " status --json").then(function (out) {
+      var s = String(out == null ? "" : out);
+      var i = s.indexOf("{"), j = s.lastIndexOf("}");
+      if (i < 0 || j <= i) throw new Error("no-json: " + s.slice(0, 160));
+      return JSON.parse(s.slice(i, j + 1));
+    });
+  }
+
   function refresh() {
-    sh(CTL + " status --json").then(function (out) {
-      var data;
-      try { data = JSON.parse(String(out).trim()); } catch (e) { data = null; }
-      if (!data) throw new Error("bad-status");
+    if (inFlight) return;
+    inFlight = true;
+    readStatus().then(function (data) {
+      inFlight = false;
       render(data);
+      if (!beaconed) {
+        beaconed = true;
+        beacon("ok h=" + lastHeight() + " eff=" + (data.effective || "?") + " " + location.pathname);
+      }
       if (logVisible) loadLog();
     }).catch(function (err) {
-      if (String(err && err.message) === "no-bridge") noBridge();
+      inFlight = false;
+      var msg = String((err && err.message) || err);
+      if (msg === "no-bridge") { noBridge(); return; }
+      $("status").className = "status s-bad";
+      $("statusText").textContent = T.readFail;
+      showBanner(T.readFailHint + "<br><code>" + escapeHtml(msg.slice(0, 200)) + "</code>");
+      beacon("fail " + msg.slice(0, 300));
     });
   }
 
@@ -339,7 +422,9 @@
   $("btnLog").textContent = T.showLog;
 
   if (!bridge()) noBridge();
-  refresh();
+  // exec is synchronous and blocks this thread, so let the first frame paint
+  // before the panel asks for a status.
+  setTimeout(refresh, 30);
 
   setInterval(function () {
     if (document.hidden) return;

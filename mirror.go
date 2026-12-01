@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // appPrefsCandidates lists where the app's settings file may live.
@@ -292,28 +293,82 @@ func matchAny(entries []string, ip string) bool {
 
 // --- process detection -------------------------------------------------------
 
-// appProcessRunning reports whether the official app has a live process. The
-// daemon steps aside for it, so the app's server can bind its port.
-func appProcessRunning(pkg string) bool {
+// procWatch answers "is the official app running?" for the yield loop. A
+// process cannot change its cmdline, so each pid is inspected once and
+// remembered; entries expire so a recycled pid is looked at again. This keeps
+// the per-tick cost at one directory read instead of one file read per process.
+type procWatch struct {
+	pkg     string
+	memo    map[string]procEntry
+	matched string
+	seq     int
+}
+
+type procEntry struct {
+	hit bool
+	at  int64 // unix seconds
+}
+
+func newProcWatch(pkg string) *procWatch {
+	return &procWatch{pkg: pkg, memo: make(map[string]procEntry, 256)}
+}
+
+func (w *procWatch) running() bool { return w.pid() != "" }
+
+// pid returns the app's pid, or "" when it is not running.
+func (w *procWatch) pid() string {
+	if w.matched != "" {
+		if _, err := os.Stat("/proc/" + w.matched); err == nil {
+			return w.matched
+		}
+		delete(w.memo, w.matched)
+		w.matched = ""
+	}
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
-		return false
+		return ""
+	}
+	now := time.Now().Unix()
+	if len(w.memo) > 8192 {
+		w.memo = make(map[string]procEntry, 256)
 	}
 	for _, e := range entries {
 		name := e.Name()
 		if name[0] < '0' || name[0] > '9' {
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join("/proc", name, "cmdline"))
-		if err != nil || len(raw) == 0 {
-			continue
+		ent, ok := w.memo[name]
+		if !ok || now-ent.at > entryTTL(name) {
+			ent = procEntry{hit: cmdlineHas(filepath.Join("/proc", name, "cmdline"), w.pkg), at: now}
+			w.memo[name] = ent
 		}
-		cmdline := strings.ReplaceAll(string(raw), "\x00", " ")
-		if strings.Contains(cmdline, pkg) {
-			return true
+		if ent.hit {
+			w.matched = name
+			return name
 		}
 	}
-	return false
+	return ""
+}
+
+// entryTTL staggers re-inspection across pids so no single tick re-reads them
+// all at once.
+func entryTTL(pid string) int64 {
+	var h int64
+	for i := 0; i < len(pid); i++ {
+		h = h*31 + int64(pid[i])
+	}
+	if h < 0 {
+		h = -h
+	}
+	return 40 + h%21
+}
+
+func cmdlineHas(path, needle string) bool {
+	raw, err := os.ReadFile(path)
+	if err != nil || len(raw) == 0 {
+		return false
+	}
+	return strings.Contains(strings.ReplaceAll(string(raw), "\x00", " "), needle)
 }
 
 // receiveDir translates the app's "save to folder" setting into a path this

@@ -39,6 +39,8 @@ daemon_bin() {
 state_value() { sed -n '1p' "$STATE" 2>/dev/null | tr -d '\r\n'; }
 
 BIN=$(daemon_bin)
+# Same reason as in ctl.sh: the payload arrives without the exec bit.
+[ -x "$BIN" ] || chmod 755 "$BIN" 2>/dev/null
 printf '%s\n' "$$" >"$SUP_PID"
 log "supervisor up (pid $$, bin=$BIN)"
 

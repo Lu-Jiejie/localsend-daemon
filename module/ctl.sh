@@ -33,6 +33,7 @@ SUP_PID="$DATA/supervisor.pid"
 DMN_PID="$DATA/daemon.pid"
 RUNTIME="$DATA/runtime.json"
 CONFIG="$DATA/config.json"
+PROP="$MODDIR/module.prop"
 
 mkdir -p "$DATA" 2>/dev/null
 
@@ -59,7 +60,7 @@ daemon_bin() {
 
 seed_config() {
     [ -f "$CONFIG" ] && return 0
-    cat >"$CONFIG" <<'JSON'
+    cat >"$CONFIG" <<JSON
 {
     "alias": "LocalSend",
     "port": 53317,
@@ -70,7 +71,8 @@ seed_config() {
     "device_type": "mobile",
     "announce_seconds": 10,
     "mirror_app": true,
-    "yield_to_app": true
+    "yield_to_app": true,
+    "module_prop": "$PROP"
 }
 JSON
     chmod 600 "$CONFIG" 2>/dev/null
@@ -109,6 +111,16 @@ pids_matching() {
     for d in /proc/[0-9]*; do
         p=${d#/proc/}
         [ "$p" = "$$" ] && continue
+        # Reading comm first keeps the expensive cmdline read down to the few
+        # processes that can actually be ours; a full /proc walk with one fork
+        # per process takes seconds and the WebUI blocks on this call.
+        cm=""
+        IFS= read -r cm <"$d/comm" 2>/dev/null
+        case "$cm" in
+            *localsend*) ;;
+            sh|ash|bash|busybox|dash) ;;
+            *) continue ;;
+        esac
         cmd=$(cmdline_of "$p")
         case "$cmd" in
             *"$pattern"*) printf '%s ' "$p" ;;
@@ -173,12 +185,56 @@ kill_supervisors() {
 
 state_value() { sed -n '1p' "$STATE" 2>/dev/null | tr -d '\r\n'; }
 
+# The manager shows module.prop's description in the module list, so put the
+# state in front of the original wording. The running daemon keeps it fresh;
+# this covers the transitions a stopped daemon cannot report itself.
+DESC_BUSY='🟡 启动中/Starting'
+DESC_STOP='🔴 已停止/Stopped'
+
+set_desc() {
+    [ -f "$PROP" ] && [ -w "$PROP" ] || return 0
+    # Read the file line by line instead of using grep/sed: the description holds
+    # emoji and Chinese, and outside a UTF-8 locale those tools can decide the
+    # file is binary. Shell string handling is byte-transparent.
+    tmp="$PROP.tmp"
+    : >"$tmp" 2>/dev/null || return 0
+    changed=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            description=*)
+                body=${line#description=}
+                case "$body" in
+                    🟢*|🟡*|🔴*) body=${body#*· } ;;
+                esac
+                new="description=$1 · $body"
+                if [ "$new" != "$line" ]; then
+                    line=$new
+                    changed=1
+                fi
+                ;;
+        esac
+        printf '%s\n' "$line" >>"$tmp"
+    done <"$PROP"
+    if [ "$changed" = 1 ] && mv -f "$tmp" "$PROP" 2>/dev/null; then
+        chmod 644 "$PROP" 2>/dev/null
+    else
+        rm -f "$tmp" 2>/dev/null
+    fi
+    return 0
+}
+
 do_start() {
     rotate_log
     seed_config
     printf 'running\n' >"$STATE"
+    set_desc "$DESC_BUSY"
 
     bin=$(daemon_bin)
+    # The zip cannot carry permission bits, and installers chmod the scripts
+    # but not bin/, so the payload arrives 0644 and would never exec.
+    if [ -f "$bin" ] && [ ! -x "$bin" ]; then
+        chmod 755 "$bin" 2>/dev/null
+    fi
     if [ ! -x "$bin" ]; then
         log "start: binary missing or not executable: $bin"
         printf 'error: binary not found: %s\n' "$bin" >&2
@@ -229,6 +285,9 @@ do_stop() {
         pkill -f 'localsend-recv' 2>/dev/null
     fi
 
+    # The daemon is gone, so nothing else will update the module list.
+    set_desc "$DESC_STOP"
+
     log "stop: done"
     return 0
 }
@@ -252,16 +311,43 @@ configured_port() {
     sed -n 's/.*"port": *\([0-9][0-9]*\).*/\1/p' "$CONFIG" 2>/dev/null | sed -n '1p'
 }
 
-# effective_state summarises what is actually true right now, not just what the
-# state file claims: a stale "running" with no process must not read as healthy.
-effective_state() {
+# The daemon rewrites runtime.json every 5s, so a young snapshot proves it is
+# alive without walking /proc — which is slow as root, where every shell process
+# costs a fork to inspect.
+RUNTIME_FRESH=20
+
+runtime_epoch() {
+    sed -n 's/.*"updated_epoch": *\([0-9][0-9]*\).*/\1/p' "$RUNTIME" 2>/dev/null | sed -n '1p'
+}
+
+runtime_fresh() {
+    [ -s "$RUNTIME" ] || return 1
+    e=$(runtime_epoch)
+    [ -n "$e" ] || return 1
+    now=$(date +%s 2>/dev/null)
+    [ -n "$now" ] || return 1
+    age=$((now - e))
+    [ "$age" -ge -5 ] && [ "$age" -le "$RUNTIME_FRESH" ] || return 1
+    # A snapshot written seconds before the daemon was killed is still young, so
+    # confirm its pid exists before calling it alive.
+    pid=$(field pid)
+    [ -n "$pid" ] && [ -d "/proc/$pid" ]
+}
+
+# effective_state_from DPID SPID summarises what is actually true right now, not
+# just what the state file claims: a stale "running" with no process must not
+# read as healthy.
+effective_state_from() {
+    dpid=$1
+    spid=$2
     st=$(state_value)
     [ -n "$st" ] || st="stopped"
 
-    d=$(find_daemons)
-    s=$(find_supervisor)
-    dpid=${d%% *}
-    spid=${s%% *}
+    if runtime_fresh; then
+        if [ "$(field yielding)" = "true" ]; then printf 'standby'; else printf 'running'; fi
+        return 0
+    fi
+
     yielding=""
     serving=""
     if [ -s "$RUNTIME" ]; then
@@ -269,13 +355,10 @@ effective_state() {
         serving=$(field serving)
     fi
 
-    if [ "$st" = "stopped" ] && [ -z "$dpid" ]; then
-        printf 'stopped'
-    elif [ -z "$dpid" ] && [ -n "$spid" ]; then
+    if [ -z "$dpid" ] && [ -n "$spid" ]; then
         printf 'starting'
     elif [ -z "$dpid" ]; then
-        # state says running, nothing is actually alive
-        printf 'error'
+        if [ "$st" = "stopped" ]; then printf 'stopped'; else printf 'error'; fi
     elif [ "$yielding" = "true" ]; then
         printf 'standby'
     elif [ "$serving" = "true" ]; then
@@ -291,16 +374,33 @@ effective_state() {
     fi
 }
 
+effective_state() {
+    d=$(find_daemons)
+    s=$(find_supervisor)
+    effective_state_from "${d%% *}" "${s%% *}"
+}
+
 do_status_json() {
     st=$(state_value)
     [ -n "$st" ] || st="stopped"
-    eff=$(effective_state)
-    d=$(find_daemons)
-    s=$(find_supervisor)
-    dpid=${d%% *}
-    spid=${s%% *}
+
+    if runtime_fresh; then
+        dpid=$(field pid)
+        [ -n "$dpid" ] || dpid=0
+        n=1
+        spid=$(cat "$SUP_PID" 2>/dev/null)
+        [ -n "$spid" ] || spid=0
+    else
+        d=$(find_daemons)
+        s=$(find_supervisor)
+        dpid=${d%% *}
+        spid=${s%% *}
+        n=0
+        for p in $d; do n=$((n + 1)); done
+    fi
+    eff=$(effective_state_from "$dpid" "$spid")
     supervised=false
-    [ -n "$spid" ] && supervised=true
+    [ -n "$spid" ] && [ "$spid" != "0" ] && supervised=true
 
     rt='null'
     if [ -s "$RUNTIME" ]; then
@@ -311,8 +411,6 @@ do_status_json() {
             rt=$(cat "$RUNTIME" 2>/dev/null)
         fi
     fi
-    n=0
-    for p in $d; do n=$((n + 1)); done
     printf '{"state":"%s","effective":"%s","daemon_pid":%s,"daemons":%s,"supervisor_pid":%s,"supervised":%s,"log":"%s","runtime":%s}\n' \
         "$st" "$eff" "${dpid:-0}" "$n" "${spid:-0}" "$supervised" "$LOG" "$rt"
 }

@@ -40,13 +40,13 @@ Scope is the receive side of LocalSend protocol v2.2 only — `announce`, `/regi
 
 ## Install
 
-Grab **`localsend-daemon-v0.5.1.zip`** from [Releases](https://github.com/Lu-Jiejie/localsend-daemon/releases/latest) and flash it in KernelSU / Magisk / APatch (*Modules → Install from storage*). From a shell:
+Grab **`localsend-daemon-v0.5.5.zip`** from [Releases](https://github.com/Lu-Jiejie/localsend-daemon/releases/latest) and flash it in KernelSU / Magisk / APatch (*Modules → Install from storage*). From a shell:
 
 ```bash
-curl -LO https://github.com/Lu-Jiejie/localsend-daemon/releases/latest/download/localsend-daemon-v0.5.1.zip
-adb push localsend-daemon-v0.5.1.zip /sdcard/Download/
-adb shell su -c 'ksud module install /sdcard/Download/localsend-daemon-v0.5.1.zip'        # KernelSU
-adb shell su -c 'magisk --install-module /sdcard/Download/localsend-daemon-v0.5.1.zip'   # Magisk
+curl -LO https://github.com/Lu-Jiejie/localsend-daemon/releases/latest/download/localsend-daemon-v0.5.5.zip
+adb push localsend-daemon-v0.5.5.zip /sdcard/Download/
+adb shell su -c 'ksud module install /sdcard/Download/localsend-daemon-v0.5.5.zip'        # KernelSU
+adb shell su -c 'magisk --install-module /sdcard/Download/localsend-daemon-v0.5.5.zip'   # Magisk
 ```
 
 Building from source instead: `pwsh -File build.ps1` writes the same zip into `dist/` (see [Build](#build)).
@@ -138,7 +138,7 @@ After editing, run `su -c 'pkill -f localsend-daemon'` — the supervisor restar
 ## Build
 
 ```powershell
-pwsh -File build.ps1            # cross-compile linux/arm64+arm+amd64, pack dist/localsend-daemon-v0.5.1.zip
+pwsh -File build.ps1            # cross-compile linux/arm64+arm+amd64, pack dist/localsend-daemon-v0.5.5.zip
 pwsh -File build.ps1 -Test      # also run the protocol smoke test (37 checks)
 ```
 

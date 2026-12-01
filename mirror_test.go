@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"runtime"
+	"testing"
+)
 
 // The app stores its "save to folder" setting as a path an app can see. Root
 // cannot write through the FUSE view, so the daemon rewrites it to /data/media.
@@ -56,5 +59,28 @@ func TestSenderPolicy(t *testing.T) {
 	off.pin = "1234"
 	if code, _ := off.check("10.0.0.1", "ZZ", "1234"); code != 0 {
 		t.Errorf("quick save off with a matching pin should pass, got %d", code)
+	}
+}
+
+// The yield loop asks the watcher every tick; it must find a live process and
+// must not touch /proc on a host without one.
+func TestProcWatch(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		if got := newProcWatch("whatever").pid(); got != "" {
+			t.Errorf("without /proc a watch should report nothing, got %q", got)
+		}
+		return
+	}
+
+	w := newProcWatch("localsend-daemon") // this test binary's own path
+	pid := w.pid()
+	if pid == "" {
+		t.Fatal("expected to find the test process itself")
+	}
+	if again := w.pid(); again != pid {
+		t.Errorf("memoised pid changed: %q -> %q", pid, again)
+	}
+	if got := newProcWatch("no-such-package-xyzq").pid(); got != "" {
+		t.Errorf("expected no match, got %q", got)
 	}
 }
